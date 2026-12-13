@@ -93,7 +93,10 @@ export class SessionState {
 	guide = "";
 	brief?: Brief;
 	suspended = false;
-	constructor(settings: Options) {
+	constructor(
+		settings: Options,
+		private readonly notify: () => void,
+	) {
 		this.router = new Router(settings);
 	}
 	set(t?: Task) {
@@ -109,6 +112,7 @@ export class SessionState {
 		this.known = true;
 		this.metrics.change(t?.phase ?? "idle");
 		if (!t || !running(t)) this.armed = false;
+		this.notify();
 	}
 	interrupt() {
 		this.brief = undefined;
@@ -122,6 +126,7 @@ export class Runtime {
 	readonly store: Store;
 	idleSupported = true;
 	closed = false;
+	changed: (id: string) => void = () => {};
 	constructor(
 		readonly host: Plugin.Context,
 		store?: Store,
@@ -133,7 +138,7 @@ export class Runtime {
 	session(id: string) {
 		let s = this.sessions.get(id);
 		if (!s) {
-			s = new SessionState(this.settings);
+			s = new SessionState(this.settings, () => this.changed(id));
 			this.sessions.set(id, s);
 		}
 		return s;
@@ -200,6 +205,7 @@ export class Runtime {
 		await s.router.infer(text).catch(() => {
 			s.warning = "Specialist unavailable; use core tools.";
 		});
+		this.changed(id);
 	}
 	async context(e: SessionContext) {
 		const id = e.sessionID,
@@ -310,6 +316,7 @@ export class Runtime {
 				`Active: ${[...s.router.active.keys()].join(", ")}. Use ocpt status for specialist guidance.`,
 			);
 		if (parts.some(Boolean)) tail(e, parts.filter(Boolean).join("\n"));
+		if (s.router.active.size) this.changed(id);
 	}
 	async idle({ sessionID: id, background }: SessionIdle) {
 		const s = this.sessions.get(id);
@@ -317,6 +324,7 @@ export class Runtime {
 		if (background.some((job) => job.sessionID === id)) return;
 		if (!s.task || !running(s.task)) {
 			s.router.expire();
+			this.changed(id);
 			return;
 		}
 		if (!s.armed) return;
@@ -333,6 +341,7 @@ export class Runtime {
 			});
 			if (!running(t)) {
 				s.router.expire();
+				this.changed(id);
 				await this.notice(id, t.waiting?.reason ?? t.status);
 				return;
 			}

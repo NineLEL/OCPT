@@ -138,7 +138,7 @@ test("runtime recovers interrupted write and requires reconciliation before anot
 	const id = f.task().id;
 	f.close();
 	const g = await fixture(t, {}, f.store);
-	assert.match(await g.cmd("status"), /WAITING/);
+	assert.match(await g.cmd("status"), /Waiting.*\n[\s\S]*Runtime reloaded/);
 	await g.cmd(`resume ${id}`, "new");
 	assert.equal(g.r.session("new").task.recovery.uncertain, true);
 	await assert.rejects(

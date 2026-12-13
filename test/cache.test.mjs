@@ -212,7 +212,7 @@ test("cache command and AgentScope show only observed session counters, includin
 	await new Promise((resolve) => setImmediate(resolve));
 	assert.match(
 		await f.cmd("cache"),
-		/input 50, cache read 4096, cache write 0, output 12/,
+		/98\.8% of session input read from cache\s+Uncached input\s+50\s+Cache read\s+4,096\s+Cache write\s+0\s+Output\s+12/,
 	);
 	assert.match(await f.cmd("cache", "other"), /unavailable/);
 	const result = await f.call({

@@ -17,6 +17,8 @@ export async function fixture(t, options = {}, existing) {
 		commands = [],
 		sent = [],
 		notices = [],
+		changes = [],
+		rpc = {},
 		jobs = [],
 		events = [];
 	let deliver;
@@ -24,9 +26,15 @@ export async function fixture(t, options = {}, existing) {
 		options,
 		location: { directory: "project" },
 		rpc: {
-			register: async () => ({
-				events: { emit: async (_, p) => notices.push(p) },
-			}),
+			register: async (_, handlers) => {
+				Object.assign(rpc, handlers);
+				return {
+					events: {
+						emit: async (name, p) =>
+							(name === "notice" ? notices : changes).push(p),
+					},
+				};
+			},
 		},
 		permission: { assert: async () => {}, list: async () => [] },
 		model: {
@@ -113,6 +121,8 @@ export async function fixture(t, options = {}, existing) {
 		close,
 		sent,
 		notices,
+		changes,
+		rpc,
 		jobs,
 		hooks,
 		tools,

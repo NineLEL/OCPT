@@ -1,5 +1,7 @@
 # Troubleshooting
 
+**No sidebar card.** Open a session with a saved task or enable a specialist, and show the OpenCode sidebar. Widen the terminal if it hides the sidebar. Click `▸ OCPT` to expand a collapsed card. If the TUI predates the update, reopen it. `/ocpt status` works independently of the slot. A missing cache line means no session token totals are available yet.
+
 **No `/ocpt` or no response.** Check `opencode --version` and `opencode plugin list`. Confirm the config uses `plugins` and points to the built directory with `package.json`, `dist/index.js` and installed dependencies. Relative paths are relative to the config. Restart the terminal UI after changing the package path. A command response is a live TUI RPC event; a disconnected or headless client will miss it. Reissue `/ocpt status` in the same session. Commands for status and controls do not ask a model to narrate their results.
 
 **No continuation.** Check `/ocpt status`. User prompts, rejected permissions, interruption, missing tools, admission failures and runtime reloads can suspend work. Inspect outstanding host jobs and files. Select a tool-capable model and permit the `ocpt` action under your normal host rules if desired. Run `/ocpt resume` after resolving the cause. `auto` controls specialist routing only. An explicit `pause` stops new OCPT admissions, not an already running process. Use OpenCode's interrupt control for that.

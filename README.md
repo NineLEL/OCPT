@@ -1,4 +1,4 @@
-# OCPT Universal 0.1.1
+# OCPT Universal 0.2.0
 
 **OpenCode Persistent Thinking** is a server plugin for OpenCode V2 with a small terminal UI companion. It keeps a coding objective, milestones and verification evidence across turns and sessions. Work runs through the current OpenCode session, using its selected model, tools and permission rules. There is no model client, judge, provider configuration or extra API key in OCPT.
 
@@ -28,6 +28,25 @@ In the **target project's** `opencode.jsonc`, append an entry to the existing `p
 ```
 
 OpenCode watches the plugin config. In the terminal UI, try `/ocpt`, then `/ocpt capabilities`. Use `/reload` if needed. Short responses are toasts; longer ones use a dialog. These commands do not start a model call. The package has no desktop-specific view. Other clients need to subscribe to the `ocpt` RPC `notice` event for command output. See [compatibility](docs/compatibility.md) for version and test boundaries.
+
+## Session sidebar
+
+Start an objective or enable a specialist to see the OCPT card in OpenCode's session sidebar. Click its header to collapse or expand it. The card updates as work progresses, without polling or model calls.
+
+```text
+▾ OCPT             ● In progress
+Improve payment retries
+Deep · Cycle 0/6 · Work
+Steps   ━━━━━┄┄┄┄┄  1/2
+Checks  ┄┄┄┄┄┄┄┄┄┄  0/1
+Next: Verify retry limits
+TestMind
+Cache 98.8% · /ocpt status
+```
+
+**Steps** counts completed milestones. **Checks** counts criteria backed by evidence. **Cycle** counts automatic continuations in this run. A paused or blocked task shows how to continue. Cache reuse appears only when OpenCode supplies nonzero session input totals. It is the share read from cache, including cache writes in the denominator, not a cost estimate.
+
+Use `/ocpt status` for the full plan, verification criteria, checkpoint and task ID, including when the sidebar is hidden. Use `/ocpt` for the command guide.
 
 ## First task
 
@@ -66,7 +85,7 @@ OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The ag
 
 The defaults are six extra turns and two consecutive stalls in deep mode, three and one in balanced, ten and three in maximum. All default to two accumulated tool failures until a successful recognized check. Optional limits in [example.jsonc](example.jsonc) override the defaults. [config.schema.json](config.schema.json) describes the **options** object only.
 
-## Verification in 0.1.1
+## Verification and input reuse
 
 OCPT keeps one fixed dispatcher and leaves the system prompt, tool definitions and existing messages untouched during context assembly. The model reads task details and specialist guidance with `ocpt` action `status`. The current source build skips reminders while that result remains visible, even across ordinary automatic continuations. After compaction, resume or a model switch, it requests a fresh handoff when needed. `/ocpt cache` shows host counters, not a per-request hit rate or billing estimate. Provider caching is not guaranteed.
 
@@ -77,6 +96,7 @@ Run tests in the foreground and keep their pass summary visible. Exit code zero 
 ```powershell
 npm run typecheck
 npm test
+npm run test:tui
 npm run lint
 npm run format:check
 npm run smoke
@@ -84,7 +104,7 @@ npm run bench
 npm pack
 ```
 
-`npm test` builds the package and schema before running Node tests. `npm run format` formats source, tests, scripts and project configuration. Run the build before `smoke` or `bench`. Smoke needs `tar`, npm and OpenCode on PATH; it installs the packed production dependencies in a temporary directory (registry access may be needed), uses private standalone CLI processes and removes its fixture. `npm pack` rebuilds the distribution. The package has not been published to a registry.
+`npm test` builds the package and schema before running Node tests. `npm run test:tui` uses OpenTUI's native test renderer after the build (tested with Node 26.12.1 and its experimental FFI support). `npm run format` formats source, tests, scripts and project configuration. Run the build before `smoke` or `bench`. Smoke needs `tar`, npm and OpenCode on PATH; it installs the packed production dependencies in a temporary directory (registry access may be needed), uses private standalone CLI processes and removes its fixture. `npm pack` rebuilds the distribution. The package has not been published to a registry.
 
 - [Architecture, lifecycle and verification](docs/architecture.md)
 - [Specialists and integrations](docs/capabilities.md)

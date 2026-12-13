@@ -2,7 +2,9 @@
 
 ## Boundaries
 
-`src/index.ts` installs the V2 server part, one command, one direct tool and a typed RPC event. `src/tui.ts` listens only for notices for the current session or home location. `src/commands.ts` parses command arguments. Start, pause, stop, transfer, scheduling and human attestations are command operations, not actions on the model-facing dispatcher. No evaluator calls an LLM. No code here runs a terminal command on behalf of the agent.
+`src/index.ts` installs the V2 server part, one command, one direct tool and typed RPC. `src/tui.ts` presents command notices for the current session or home location. `src/commands.ts` parses command arguments. Start, pause, stop, transfer, scheduling and human attestations are command operations, not actions on the model-facing dispatcher. No evaluator calls an LLM. No code here runs a terminal command on behalf of the agent.
+
+`src/sidebar.tsx` contributes a collapsible `sidebar.content` slot. A read-only `sidebar` RPC returns bounded display fields from `src/presentation.ts`. Viewing a saved task does not recover it, modify its checkpoint or enqueue a turn. The server compares display values before emitting `changed` with the session ID alone. The mounted card refreshes on matching events and discards stale replies after session changes or unmount. Cache counts come from reactive OpenCode session data. No task transcript or RPC data is added to model input.
 
 `src/runtime.ts` connects the host hooks to `src/state.ts`, `src/observe.ts` and `src/store.ts`. Each session has its own router, request state and local counters. First use reads just the workspace state file. OCPT registers one fixed dispatcher. The context hook leaves system text, tool definitions and prior messages intact, including during errors. Ordinary dormant requests carry no additional messages. No repository scan, subprocess or periodic job occurs at setup.
 

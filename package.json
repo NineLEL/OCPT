@@ -1,6 +1,6 @@
 {
 	"name": "ocpt-universal",
-	"version": "0.1.1",
+	"version": "0.2.0",
 	"description": "Provider-neutral persistent objectives and on-demand specialists for OpenCode V2",
 	"type": "module",
 	"exports": {
@@ -25,6 +25,7 @@
 		"format": "biome format --write src test scripts package.json tsconfig.json",
 		"format:check": "biome format src test scripts package.json tsconfig.json",
 		"test": "npm run build && node --test test/*.test.mjs",
+		"test:tui": "node --conditions=browser --test test/sidebar.render.mjs",
 		"bench": "node scripts/bench.mjs",
 		"smoke": "node scripts/smoke.mjs",
 		"prepack": "npm run build"
@@ -34,10 +35,30 @@
 		"proper-lockfile": "4.1.2",
 		"zod": "^4.3.6"
 	},
+	"peerDependencies": {
+		"@opentui/core": ">=0.8.0",
+		"@opentui/solid": ">=0.8.0",
+		"solid-js": ">=1.9.0"
+	},
+	"peerDependenciesMeta": {
+		"@opentui/core": {
+			"optional": true
+		},
+		"@opentui/solid": {
+			"optional": true
+		},
+		"solid-js": {
+			"optional": true
+		}
+	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.4.0",
+		"@opencode/theme": "2.5.1",
+		"@opentui/core": "0.9.13",
+		"@opentui/solid": "0.9.13",
 		"@types/node": "^24.0.0",
 		"@types/proper-lockfile": "^4.1.4",
+		"solid-js": "1.9.17",
 		"typescript": "^6.0.0"
 	}
 }

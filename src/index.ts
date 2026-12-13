@@ -1,6 +1,9 @@
 import * as Plugin from "@opencode/plugin/promise/plugin";
 import { command } from "./commands.js";
 import { channel } from "./rpc.js";
+import { sidebar } from "./presentation.js";
+import { current } from "./store.js";
+import { z } from "zod";
 import { Runtime, tail } from "./runtime.js";
 import { running } from "./state.js";
 import type { Store } from "./store.js";
@@ -8,19 +11,87 @@ import type { Store } from "./store.js";
 export async function install(ctx: Plugin.Context, store?: Store) {
 	const r = new Runtime(ctx, store),
 		abort = new AbortController();
-	const channelRegistration = await ctx.rpc.register(channel, {});
+	// Sidebar reads must never recover, resume or otherwise mutate a task.
+	const channelRegistration = await ctx.rpc.register(channel, {
+		sidebar: async ({ sessionID }) => {
+			const task = r.sessions.get(sessionID)?.task;
+			if (task) return sidebar(r, sessionID, task);
+			const { tasks } = await r.store.load();
+			return sidebar(
+				r,
+				sessionID,
+				current(tasks, sessionID) ??
+					tasks.findLast((t) => t.session === sessionID),
+			);
+		},
+	});
+	const previous = new WeakMap<object, string>();
+	r.changed = (id) => {
+		const s = r.sessions.get(id);
+		if (!s || r.closed) return;
+		const view = sidebar(r, id, s.task);
+		const key = JSON.stringify(view);
+		const last = previous.get(s);
+		if (key === last) return;
+		previous.set(s, key);
+		if (!last && !view.task && !view.active.length) return;
+		// Event streams are shared across locations. Send no task text here.
+		void channelRegistration.events
+			.emit("changed", { sessionID: id })
+			.catch(() => previous.delete(s));
+	};
 	r.notice = (sessionID, text) =>
 		channelRegistration.events.emit("notice", { sessionID, text });
 	await ctx.command.transform((editor) =>
 		editor.add({
 			name: "ocpt",
-			description: "Persistent objectives and optional specialists",
+			description: "Track an objective, review progress and manage specialists",
 			async execute({ sessionID, prompt }) {
-				const message = await command(r, sessionID, prompt.text).catch(
-					() =>
-						"OCPT request declined. Check input, task status, permissions and storage. Use /ocpt for syntax.",
-				);
-				await r.notice(sessionID, message);
+				const op = prompt.text.trim().split(/\s+/)[0] ?? "";
+				const titles: Record<string, string> = {
+					status: "Task overview",
+					cache: "Session cache",
+					history: "Recent tasks",
+					capabilities: "Specialists",
+					help: "Command guide",
+					"": "Command guide",
+				};
+				let text: string,
+					error = false;
+				try {
+					text = await command(r, sessionID, prompt.text);
+				} catch (cause) {
+					error = true;
+					const issue =
+						cause instanceof z.ZodError ? cause.issues[0] : undefined;
+					if (op === "start" && cause instanceof SyntaxError)
+						text =
+							"Invalid task JSON. Use /ocpt start <objective> or a JSON object.";
+					else if (issue?.code === "too_big" && issue.path[0] === "objective")
+						text = `Objective exceeds ${issue.maximum} characters. Shorten it or move details into the description.`;
+					else if (op === "start" && issue)
+						text =
+							"Check the task fields. Give a short objective without credentials or opaque data.";
+					else if (op === "resume")
+						text =
+							"Check /ocpt history for the task ID. Pause an active or scheduled task before transferring it.";
+					else if (op === "enable" || op === "disable")
+						text = "Choose an available name from /ocpt capabilities.";
+					else
+						text =
+							"Request declined. Check /ocpt status and permissions, or use /ocpt help for syntax.";
+				}
+				r.changed(sessionID);
+				await channelRegistration.events.emit("notice", {
+					sessionID,
+					text,
+					error,
+					title: error
+						? "Action needed"
+						: Object.hasOwn(titles, op)
+							? titles[op]
+							: "",
+				});
 			},
 		}),
 	);

@@ -12,34 +12,17 @@ import {
 	savePoint,
 	terminal,
 	verify,
-	type Task,
 } from "./state.js";
 import { current } from "./store.js";
 
-const help = `/ocpt start <objective or JSON> · status · cache · history · pause · resume [task-id] · stop · verify · attest <index> <evidence> · mode deep|balanced|maximum · schedule <ISO time> · capabilities · enable|disable <name> · auto on|off`;
-function describe(t: Task) {
-	return [
-		`${t.status} / ${t.phase} · ${t.mode} · ${t.cycles} continuations`,
-		`${t.objective} (${t.id})`,
-		`Steps: ${t.plan.filter((s) => s.done).length}/${t.plan.length} · Verified: ${t.evidence.length}/${t.criteria.length}`,
-		...t.criteria.map(
-			(c, i) =>
-				`${i}. ${t.evidence.some((e) => e.criterion === i) ? "✓" : "○"} ${c}`,
-		),
-		t.waiting && `${t.waiting.reason} → ${t.waiting.condition}`,
-		t.recovery.uncertain && "Inspect previous action before retry.",
-		`Checkpoint: ${t.checkpoints.at(-1)?.reason ?? "none"}`,
-	]
-		.filter(Boolean)
-		.join("\n");
-}
-export async function command(r: Runtime, id: string, line: string) {
-	const [op = "", ...args] = line.trim().split(/\s+/),
-		arg = line.trim().slice(op.length).trim();
+import { describe, help, line, labels } from "./presentation.js";
+export async function command(r: Runtime, id: string, input: string) {
+	const [op = "", ...args] = input.trim().split(/\s+/),
+		arg = input.trim().slice(op.length).trim();
 	const s = await r.restore(id),
 		router = s.router;
 	const active = () =>
-		`Active: ${[...router.active.keys()].join(", ") || "none"} · auto ${router.auto ? "on" : "off"}`;
+		`Specialists: ${[...router.active.keys()].join(", ") || "none"} · Auto routing ${router.auto ? "on" : "off"}`;
 	switch (op) {
 		case "":
 		case "help":
@@ -48,26 +31,55 @@ export async function command(r: Runtime, id: string, line: string) {
 			const usage = s.metrics.usage;
 			if (!usage?.cache)
 				return "Cache usage unavailable: no host counters received in this session yet.";
-			return `Latest host session counters: input ${usage.input}, cache read ${usage.cache.read}, cache write ${usage.cache.write}, output ${usage.output}.`;
+			const total = usage.input + usage.cache.read + usage.cache.write;
+			const count = (value: number) => value.toLocaleString("en-US");
+			return [
+				total
+					? `${((usage.cache.read / total) * 100).toFixed(1)}% of session input read from cache`
+					: "No input recorded yet",
+				"",
+				`Uncached input   ${count(usage.input)}`,
+				`Cache read       ${count(usage.cache.read)}`,
+				`Cache write      ${count(usage.cache.write)}`,
+				`Output           ${count(usage.output)}`,
+			].join("\n");
 		}
 		case "history":
 			return (
 				(await r.store.load()).tasks
 					.toSorted((a, b) => b.updated - a.updated)
 					.slice(0, 10)
-					.map((t) => `${t.id} ${t.status} ${t.objective}`)
-					.join("\n") || "No tasks"
+					.map(
+						(t) => `${labels[t.status]} · ${line(t.objective, 76)}\n  ${t.id}`,
+					)
+					.join("\n\n") || "No tasks yet. Use /ocpt start <objective>."
 			);
 		case "status": {
 			const tasks = (await r.store.load()).tasks;
 			const t = current(tasks, id) ?? tasks.findLast((t) => t.session === id);
-			return `${t ? describe(t) : "No task"}\n${active()}\n${r.idleSupported ? "Idle hook available" : "Manual continuation only"}`;
+			return `${t ? describe(t, r.settings.maxCycles) : "No task yet. Use /ocpt start <objective>."}\n\n${active()}\n${r.idleSupported ? "Automatic continuation available" : "Manual continuation only"}`;
 		}
 		case "capabilities":
-			return `${capability.options.join(", ")}\n${active()}\nDisabled: ${[...router.disabled].join(", ") || "none"}\n${router.history
-				.slice(-6)
-				.map((h) => `${h.name}: ${h.reason}`)
-				.join("\n")}`;
+			return [
+				`Auto routing ${router.auto ? "on" : "off"}`,
+				"",
+				...capability.options.map(
+					(n) =>
+						`${router.active.has(n) ? "●" : "○"}  ${n.padEnd(13)} ${router.active.has(n) ? "Active" : router.disabled.has(n) ? "Disabled" : "Ready"}`,
+				),
+				"",
+				"/ocpt enable <name> · /ocpt disable <name>",
+				...(router.history.length
+					? [
+							"",
+							"Recent activity",
+							...router.history
+								.slice(-4)
+								.reverse()
+								.map((h) => `${h.name} · ${h.reason}`),
+						]
+					: []),
+			].join("\n");
 		case "auto":
 			if (!arg) return active();
 			router.auto = z.enum(["on", "off"]).parse(arg) === "on";
@@ -207,7 +219,7 @@ export async function command(r: Runtime, id: string, line: string) {
 		}
 	} else if (op === "pause" || op === "stop") {
 		const job = s.task?.recovery.scheduled;
-		const t = await r.change(id, (x) => {
+		await r.change(id, (x) => {
 			x.recovery.scheduled = null;
 			x.recovery.wakeAt = null;
 			if (op === "stop") close(x);
@@ -216,7 +228,9 @@ export async function command(r: Runtime, id: string, line: string) {
 		s.suspended = true;
 		router.expire();
 		if (job) await r.host.experimental.automation.delete({ automationID: job });
-		return describe(t);
+		return op === "stop"
+			? "Task cancelled. See /ocpt history."
+			: "Paused. Continue with /ocpt resume.";
 	} else if (op === "attest") {
 		const i = Number(args[0]);
 		if (!Number.isInteger(i)) throw Error("Need criterion index");
@@ -232,6 +246,7 @@ export async function command(r: Runtime, id: string, line: string) {
 				verify(t, i, args.slice(1).join(" "));
 				if (!terminal(t)) rest(t, "Remaining criteria need evidence");
 			}),
+			r.settings.maxCycles,
 		);
 	} else if (op === "verify") await r.change(id, beginVerification);
 	else return help;
@@ -248,5 +263,5 @@ export async function command(r: Runtime, id: string, line: string) {
 		await r.interrupt(id, "Host admission failed; inspect before resuming");
 		return "Task saved. Admission failed; /ocpt resume.";
 	}
-	return `${t.status}: ${t.objective}`;
+	return `${op === "verify" ? "Verifying" : op === "resume" ? "Resumed" : "Started"} · ${line(t.objective, 88)}`;
 }
