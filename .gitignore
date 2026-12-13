@@ -1,0 +1,22 @@
+node_modules/
+dist/
+*.tgz
+coverage/
+*.tsbuildinfo
+
+# Local plugin state, development settings and private material
+.ocpt/
+.opencode/
+.codegraph/
+opencode.json
+opencode.jsonc
+.env
+.env.*
+.npmrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.log
+*.bak
+*.tmp

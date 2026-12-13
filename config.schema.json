@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "mode": {
+      "default": "deep",
+      "type": "string",
+      "enum": [
+        "deep",
+        "balanced",
+        "maximum"
+      ]
+    },
+    "auto": {
+      "default": true,
+      "type": "boolean"
+    },
+    "enabled": {
+      "default": [],
+      "maxItems": 6,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "ArchGuard",
+          "ReviewPilot",
+          "TestMind",
+          "DevFlow",
+          "SupplyGuard",
+          "AgentScope"
+        ]
+      }
+    },
+    "disabled": {
+      "default": [],
+      "maxItems": 6,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "ArchGuard",
+          "ReviewPilot",
+          "TestMind",
+          "DevFlow",
+          "SupplyGuard",
+          "AgentScope"
+        ]
+      }
+    },
+    "maxCycles": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "maxFailures": {
+      "default": 2,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "maxStalls": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "budgetMinutes": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1440
+    }
+  },
+  "required": [
+    "mode",
+    "auto",
+    "enabled",
+    "disabled",
+    "maxFailures"
+  ],
+  "additionalProperties": false
+}

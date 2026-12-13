@@ -1,0 +1,446 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import type { Plugin } from "@opencode/plugin";
+import type {
+	SessionContext,
+	SessionIdle,
+} from "@opencode/plugin/promise/session";
+import type { ToolHooks } from "@opencode/plugin/promise/tool";
+import { z } from "zod";
+import { Router } from "./capabilities/registry.js";
+import { options, type Options } from "./config.js";
+import { guidance, instructions, marker, snapshot } from "./integrations.js";
+import {
+	after,
+	before,
+	checkCommand,
+	highImpact,
+	Metrics,
+	risk,
+} from "./observe.js";
+import {
+	digest,
+	evaluate,
+	resume,
+	rest,
+	running,
+	terminal,
+	update,
+	type Task,
+} from "./state.js";
+import { Store, current } from "./store.js";
+
+// Only the outgoing message tail can vary. Never rewrite history, system or tools.
+export function tail(e: SessionContext, text: string) {
+	const last = e.messages.at(-1);
+	if (
+		last?.role === "user" &&
+		last.content.some((p) => p.type === "text" && p.text.startsWith(marker))
+	)
+		return;
+	e.messages = [
+		...e.messages,
+		{
+			role: "user",
+			content: [{ type: "text", text: `${marker} ${text}` }],
+		},
+	];
+}
+
+// Match only our own last handoff, not a user quotation or a redacted result.
+// Keep a digest rather than another copy of the objective or transcript.
+type Brief = { call: string; hash: string; length: number };
+function visible(messages: SessionContext["messages"], brief: Brief) {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message?.role !== "tool") continue;
+		for (const part of message.content) {
+			if (
+				part.type !== "tool-result" ||
+				part.name !== "ocpt" ||
+				part.id !== brief.call
+			)
+				continue;
+			const result = part.result;
+			if (result.type === "error") return false;
+			const value =
+				result.type === "content"
+					? result.value.map((p) => (p.type === "text" ? p.text : "")).join("")
+					: result.value;
+			// Other hooks can label results. Verify the entire JSON payload, not the label.
+			const text =
+				typeof value === "string" ? value : (JSON.stringify(value) ?? "");
+			const start = text.indexOf("{");
+			return (
+				start >= 0 &&
+				digest(text.slice(start, start + brief.length)) === brief.hash
+			);
+		}
+	}
+	return false;
+}
+
+export class SessionState {
+	router: Router;
+	metrics = new Metrics();
+	armed = false;
+	generation = 0;
+	known = false;
+	task?: Task;
+	model = "";
+	toolSupport?: boolean;
+	warning = "";
+	guide = "";
+	brief?: Brief;
+	suspended = false;
+	constructor(settings: Options) {
+		this.router = new Router(settings);
+	}
+	set(t?: Task) {
+		if (
+			!t ||
+			!running(t) ||
+			t.id !== this.task?.id ||
+			t.mode !== this.task.mode ||
+			t.recovery.count !== this.task.recovery.count
+		)
+			this.brief = undefined;
+		this.task = t;
+		this.known = true;
+		this.metrics.change(t?.phase ?? "idle");
+		if (!t || !running(t)) this.armed = false;
+	}
+	interrupt() {
+		this.brief = undefined;
+		this.armed = false;
+		this.generation++;
+	}
+}
+export class Runtime {
+	readonly sessions = new Map<string, SessionState>();
+	readonly settings: Options;
+	readonly store: Store;
+	idleSupported = true;
+	closed = false;
+	constructor(
+		readonly host: Plugin.Context,
+		store?: Store,
+	) {
+		this.settings = options.parse(host.options ?? {});
+		this.store =
+			store ?? new Store(host.location.directory, host.location.workspaceID);
+	}
+	session(id: string) {
+		let s = this.sessions.get(id);
+		if (!s) {
+			s = new SessionState(this.settings);
+			this.sessions.set(id, s);
+		}
+		return s;
+	}
+	unavailable(id: string) {
+		const s = this.session(id);
+		s.interrupt();
+		s.suspended = true;
+		s.known = false;
+	}
+	async restore(id: string, s = this.session(id)) {
+		if (s.known) return s;
+		const t = current((await this.store.load()).tasks, id);
+		if (s.known) return s;
+		// After a reload the host may have stopped between admission and observation.
+		if (t && running(t))
+			s.set(
+				await this.store.change(
+					id,
+					(x) =>
+						rest(x, "Runtime reloaded; inspect work and resume explicitly"),
+					t.id,
+				),
+			);
+		else s.set(t);
+		if (t) {
+			s.router.history.push(...t.activations);
+			s.suspended = true;
+		}
+		return s;
+	}
+	async change(id: string, fn: (t: Task) => void) {
+		const s = this.session(id);
+		if (!s.task || terminal(s.task)) throw Error("No open task");
+		const updated = await this.store.change(id, fn, s.task.id);
+		if (s.task?.id === updated.id && updated.revision >= s.task.revision) {
+			// Tracking intervening user work must not suspend the new prompt.
+			if (!running(updated) && (running(s.task) || terminal(updated)))
+				s.suspended = true;
+			s.set(updated);
+		}
+		return updated;
+	}
+	async interrupt(id: string, reason: string) {
+		const s = this.sessions.get(id);
+		if (!s) return;
+		s.interrupt();
+		s.router.expire();
+		if (s.task && running(s.task))
+			await this.change(id, (t) => {
+				if (running(t)) rest(t, reason);
+			});
+	}
+	async prompt(id: string, text: string) {
+		const s = await this.restore(id);
+		if (s.task && running(s.task))
+			await this.interrupt(
+				id,
+				"User intervened; review instructions before resuming",
+			);
+		s.suspended = false;
+		s.warning = "";
+		s.router.expire();
+		await s.router.infer(text).catch(() => {
+			s.warning = "Specialist unavailable; use core tools.";
+		});
+	}
+	async context(e: SessionContext) {
+		const id = e.sessionID,
+			s = await this.restore(id);
+		const recent = e.messages.at(-1),
+			scheduled = s.task;
+		if (
+			scheduled?.recovery.scheduled &&
+			recent?.role === "user" &&
+			recent.content.some(
+				(p) => p.type === "text" && p.text.includes(wakeText(scheduled)),
+			)
+		) {
+			await this.change(id, (t) => {
+				if (
+					t.recovery.scheduled &&
+					t.recovery.wakeAt &&
+					Date.now() >= t.recovery.wakeAt &&
+					t.status === "WAITING"
+				) {
+					t.recovery.scheduled = null;
+					t.recovery.wakeAt = null;
+					resume(t, id);
+				}
+			});
+		}
+		const t = s.task && running(s.task) ? s.task : undefined;
+		for (const name of this.settings.enabled)
+			await s.router.enable(name, "preference").catch(() => {
+				s.warning = "Configured specialist unavailable.";
+			});
+		if (t) {
+			await s.router.infer(t.objective).catch(() => {
+				s.warning = "Specialist unavailable.";
+			});
+			if (s.router.history.at(-1)?.at !== t.activations.at(-1)?.at)
+				await this.change(id, (x) => {
+					x.activations = s.router.history.slice(-32);
+				});
+		}
+		if (!t && !s.router.active.size && !s.warning) {
+			s.brief = undefined;
+			s.guide = "";
+			if (s.task?.waiting)
+				tail(
+					e,
+					"Persistent work suspended. Answer only the new request. Do not resume without /ocpt resume.",
+				);
+			return;
+		}
+		const parts = [s.warning];
+		const model = JSON.stringify(e.model);
+		const indexed =
+			!!(e.tools.codegraph_codegraph_explore || e.tools.codegraph_explore) &&
+			existsSync(join(this.host.location.directory, ".codegraph"));
+		const guide = guidance(e.tools, indexed, s.router, t);
+		if (s.model !== model || s.guide !== guide) s.brief = undefined;
+		s.guide = guide;
+		const reuse = s.brief && visible(e.messages, s.brief);
+		if (s.model !== model) {
+			s.model = model;
+			s.toolSupport = undefined;
+		}
+		if (t) {
+			if (s.toolSupport === undefined) {
+				s.toolSupport = true;
+				try {
+					const list = await this.host.model.list({ types: ["chat"] });
+					s.toolSupport =
+						list.data.find(
+							(m) => m.providerID === e.model.providerID && m.id === e.model.id,
+						)?.capabilities.tools ?? true;
+				} catch {
+					/* effective tools remain authoritative */
+				}
+			}
+			if (s.toolSupport === false || !e.tools.ocpt) {
+				await this.change(id, (x) =>
+					rest(
+						x,
+						"Tool support unavailable; switch model or check tool permissions",
+						undefined,
+						true,
+					),
+				);
+				tail(
+					e,
+					"Explain that task tools are unavailable and execution is blocked. Use /ocpt resume after switching.",
+				);
+				return;
+			}
+			if (!reuse) parts.push("Call ocpt action=status before acting.");
+			if (t.failures || t.stalls)
+				parts.push(
+					"Use one shorter stage and a different approach; stop if still blocked.",
+				);
+			if (!this.idleSupported)
+				parts.push(
+					"Auto continuation unavailable. Before handing back unfinished work, record a wait with ocpt update, then request /ocpt resume.",
+				);
+			s.armed = true;
+			s.suspended = false;
+		}
+		if (!t && s.task?.waiting)
+			parts.push("Persistent work suspended. Answer only the new request.");
+		if (!reuse && s.router.active.size)
+			parts.push(
+				`Active: ${[...s.router.active.keys()].join(", ")}. Use ocpt status for specialist guidance.`,
+			);
+		if (parts.some(Boolean)) tail(e, parts.filter(Boolean).join("\n"));
+	}
+	async idle({ sessionID: id, background }: SessionIdle) {
+		const s = this.sessions.get(id);
+		if (!s || this.closed) return;
+		if (background.some((job) => job.sessionID === id)) return;
+		if (!s.task || !running(s.task)) {
+			s.router.expire();
+			return;
+		}
+		if (!s.armed) return;
+		s.armed = false;
+		const generation = s.generation;
+		try {
+			const pending = await this.host.permission.list({ sessionID: id });
+			if (generation !== s.generation || this.closed) return;
+			const t = await this.change(id, (x) => {
+				if (!running(x)) return;
+				if (pending.length)
+					rest(x, "Permission pending", "Resolve permission then /ocpt resume");
+				else evaluate(x, this.settings);
+			});
+			if (!running(t)) {
+				s.router.expire();
+				await this.notice(id, t.waiting?.reason ?? t.status);
+				return;
+			}
+			if (generation !== s.generation || this.closed) return;
+			await this.send(
+				t,
+				`Continue the next unverified milestone or report the concrete blocker. Cycle ${t.cycles}.`,
+			);
+		} catch {
+			await this.interrupt(
+				id,
+				"Continuation unavailable; inspect last outcome",
+			).catch(() => {});
+		}
+	}
+	async send(t: Task, text: string) {
+		await this.host.session.synthetic({
+			sessionID: t.session,
+			id: `msg_ocpt${t.id.replaceAll("-", "")}_${t.revision}_${t.cycles}`,
+			text,
+			description: "OCPT work",
+			delivery: "queue",
+			resume: true,
+		});
+	}
+	notice: (sessionID: string, text: string) => Promise<void> = async () => {};
+	async before(e: ToolHooks["execute.before"]) {
+		const s = this.sessions.get(e.sessionID),
+			t = s?.task;
+		if (!s || !risk(e.tool, e.input)) return;
+		if (e.tool === "plannotator" && t?.waiting && !terminal(t)) return;
+		if (s.suspended) throw Error("OCPT suspended; wait for user direction");
+		if (s.router.active.has("ReviewPilot"))
+			throw Error("ReviewPilot is read-only; disable it before making changes");
+		if (t && !terminal(t)) {
+			const impact = running(t) && highImpact(e.tool, e.input);
+			await this.change(e.sessionID, (x) => {
+				if (running(t) !== running(x) || s.suspended)
+					throw Error("Task state changed before execution");
+				if (impact) {
+					rest(
+						x,
+						"High-impact action requires manual handling",
+						undefined,
+						true,
+					);
+					return;
+				}
+				before(x, e.id, checkCommand(e.tool, e.input));
+			});
+			if (impact) {
+				throw Error(
+					"OCPT suspended. Ask the user to handle the high-impact operation before resuming.",
+				);
+			}
+		}
+	}
+	async after(e: ToolHooks["execute.after"]) {
+		const s = this.sessions.get(e.sessionID);
+		if (!s) return;
+		if ((s.task && running(s.task)) || s.router.active.has("AgentScope"))
+			s.metrics.observe(e);
+		if (!s.task || terminal(s.task) || e.tool === "ocpt") return;
+		if (!running(s.task) && !s.task.recovery.pending.includes(digest(e.id)))
+			return;
+		if (e.status === "error" || risk(e.tool, e.input))
+			await this.change(e.sessionID, (t) => after(t, e, this.settings));
+	}
+	async dispatch(id: string, value: unknown, call: string) {
+		const s = await this.restore(id);
+		const x = z
+			.strictObject({
+				action: z.enum(["status", "update", "analyze"]),
+				capability: z.string().optional(),
+				data: z.string().max(160000).optional(),
+			})
+			.parse(value);
+		if (x.action === "status") {
+			const task = s.task;
+			const result =
+				task && running(task)
+					? {
+							...snapshot(task),
+							instructions: instructions(task),
+							guidance: s.guide || undefined,
+						}
+					: { status: task?.status ?? "No task", guidance: s.guide };
+			const text = JSON.stringify(result);
+			s.brief = { call, hash: digest(text), length: text.length };
+			return result;
+		}
+		const data = JSON.parse(x.data ?? "{}");
+		if (x.action === "update") {
+			const t = await this.change(id, (task) => update(task, data));
+			return {
+				status: t.status,
+				done: t.plan.flatMap((step, i) => (step.done ? [i] : [])),
+				verified: t.evidence.map((e) => e.criterion),
+				proofs: snapshot(t).proofs,
+			};
+		}
+		const mod = [...s.router.active].find(
+			([name]) => name === x.capability,
+		)?.[1];
+		if (!mod) throw Error("Enable the specialist first");
+		return mod.analyze(data, s.metrics, s.task);
+	}
+}
+export function wakeText(t: Task) {
+	return `OCPT scheduled check ${t.id} at ${t.recovery.wakeAt}. Continue only if the runtime confirms an active task. Otherwise stop.`;
+}

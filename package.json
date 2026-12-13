@@ -1,0 +1,43 @@
+{
+	"name": "ocpt-universal",
+	"version": "0.1.1",
+	"description": "Provider-neutral persistent objectives and on-demand specialists for OpenCode V2",
+	"type": "module",
+	"exports": {
+		".": "./dist/index.js",
+		"./tui": "./dist/tui.js",
+		"./rpc": "./dist/rpc.js",
+		"./config.schema.json": "./config.schema.json"
+	},
+	"files": [
+		"dist",
+		"docs",
+		"config.schema.json",
+		"example.jsonc"
+	],
+	"engines": {
+		"node": ">=22.14"
+	},
+	"scripts": {
+		"build": "tsc && node scripts/schema.mjs",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome lint src test scripts",
+		"format": "biome format --write src test scripts package.json tsconfig.json",
+		"format:check": "biome format src test scripts package.json tsconfig.json",
+		"test": "npm run build && node --test test/*.test.mjs",
+		"bench": "node scripts/bench.mjs",
+		"smoke": "node scripts/smoke.mjs",
+		"prepack": "npm run build"
+	},
+	"dependencies": {
+		"@opencode/plugin": "2.5.1",
+		"proper-lockfile": "4.1.2",
+		"zod": "^4.3.6"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.4.0",
+		"@types/node": "^24.0.0",
+		"@types/proper-lockfile": "^4.1.4",
+		"typescript": "^6.0.0"
+	}
+}
