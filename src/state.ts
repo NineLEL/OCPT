@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from "node:crypto";
 import { z } from "zod";
 import { capability, mode, modes, type Options } from "./config.js";
+import { budgetStop, emptyUsage, usageSchema } from "./usage.js";
 
 export function digest(value: string) {
 	return createHash("sha256").update(value).digest("hex");
@@ -15,6 +16,23 @@ export const fact = z
 	.max(600)
 	.refine((s) => !sensitive.test(s), "Remove credentials or opaque data");
 const facts = z.array(fact).max(32);
+export const specText = z
+	.string()
+	.trim()
+	.min(1)
+	.max(32000)
+	.refine(
+		(text) => !sensitive.test(text) && !text.includes("\0"),
+		"Remove credentials or opaque data",
+	);
+export const specSchema = z.strictObject({
+	kind: z.enum(["inline", "file", "issue", "capture"]),
+	source: fact.optional(),
+	hash: z.string().regex(/^[a-f0-9]{64}$/),
+	text: specText,
+	sections: z.array(fact).min(1).max(32),
+	changed: z.boolean().default(false),
+});
 const n = z.int().nonnegative();
 const state = z.enum([
 	"CREATED",
@@ -66,6 +84,16 @@ export const schema = z.strictObject({
 	id: z.uuid(),
 	session: z.string().regex(/^[\w-]{1,160}$/),
 	objective: fact,
+	spec: specSchema.optional(),
+	usage: usageSchema.default(emptyUsage),
+	strategy: z
+		.strictObject({
+			changes: n,
+			reason: fact.optional(),
+			last: fact.optional(),
+			deferred: n.optional(),
+		})
+		.default(() => ({ changes: 0 })),
 	description: fact,
 	constraints: facts,
 	exclusions: facts,
@@ -263,6 +291,8 @@ export function rest(
 }
 export function resume(t: Task, session: string) {
 	if (terminal(t)) throw Error("Task closed");
+	if (t.spec?.changed) throw Error("Changed specification requires amendment");
+	if (t.session !== session) t.usage.sequence = null;
 	t.proofs = [];
 	if (t.recovery.pending.length) {
 		t.recovery.uncertain = true;
@@ -296,6 +326,7 @@ export function invalidate(t: Task) {
 }
 export function beginVerification(t: Task) {
 	if (
+		t.spec?.changed ||
 		!running(t) ||
 		t.recovery.uncertain ||
 		t.recovery.pending.length ||
@@ -331,6 +362,7 @@ export function verify(
 	t.lastVerified = savePoint(t, "Criterion verified");
 }
 export const updateInput = z.strictObject({
+	strategy: fact.optional(),
 	plan: z
 		.array(step.omit({ done: true }))
 		.min(1)
@@ -357,6 +389,8 @@ export function update(t: Task, value: unknown) {
 		t.discoveries.push(x.reconciled);
 		savePoint(t, "Outcome inspected");
 	}
+	if (x.strategy && !x.plan)
+		throw Error("Supply the revised plan with the strategy");
 	if (x.plan) {
 		if (JSON.stringify(x.plan).length > 3600)
 			throw Error("Condense milestones to 3600 characters");
@@ -376,11 +410,24 @@ export function update(t: Task, value: unknown) {
 			throw Error(
 				"Use earlier dependency indices and preserve completed steps",
 			);
-		if (!t.plan.length) t.progress++;
-		t.plan = x.plan.map((s, i) => ({ ...s, done: t.plan[i]?.done ?? false }));
-		invalidate(t);
-		if (t.status !== "IN_PROGRESS") transition(t, "IN_PROGRESS");
-		savePoint(t, "Plan updated");
+		const revised = x.plan.map((s, i) => ({
+			...s,
+			done: t.plan[i]?.done ?? false,
+		}));
+		if (JSON.stringify(revised) !== JSON.stringify(t.plan)) {
+			if (!t.plan.length) t.progress++;
+			else {
+				t.strategy.changes++;
+				t.strategy.last =
+					x.strategy ?? x.decision ?? "Revised remaining milestones";
+			}
+			t.plan = revised;
+			delete t.strategy.reason;
+			delete t.strategy.deferred;
+			// Planning alone does not mutate the workspace. New work still gates completion.
+			if (t.status !== "IN_PROGRESS") transition(t, "IN_PROGRESS");
+			savePoint(t, "Plan updated");
+		}
 	}
 	if (x.decision) t.decisions.push(x.decision);
 	if (x.discovery) t.discoveries.push(x.discovery);
@@ -390,12 +437,15 @@ export function update(t: Task, value: unknown) {
 		const s = t.plan[x.done];
 		if (
 			!s ||
+			t.recovery.pending.length ||
 			s.done ||
 			s.depends.some((i) => !t.plan[i]?.done) ||
 			t.recovery.uncertain
 		)
 			throw Error("Invalid or blocked milestone");
 		s.done = true;
+		delete t.strategy.reason;
+		delete t.strategy.deferred;
 		t.progress++;
 		savePoint(t, "Milestone checked");
 	}
@@ -407,24 +457,48 @@ export function update(t: Task, value: unknown) {
 		verify(t, x.criterion, x.summary, x.proof);
 	}
 }
+export function ready(t: Task) {
+	return t.plan
+		.flatMap((step, i) =>
+			!step.done && step.depends.every((d) => t.plan[d]?.done) ? [i] : [],
+		)
+		.sort(
+			(a, b) =>
+				Number(a === t.strategy.deferred) - Number(b === t.strategy.deferred),
+		);
+}
+export function adapt(t: Task, reason: string) {
+	if (t.strategy.reason || t.recovery.uncertain || !running(t)) return;
+	const candidates = ready(t);
+	t.strategy.reason = reason;
+	if (candidates.length > 1) t.strategy.deferred = candidates[0];
+	savePoint(t, "Strategy review requested");
+}
 export function evaluate(t: Task, settings: Options, now = Date.now()) {
 	if (!running(t)) return false;
 	const defaults = modes[t.mode];
 	t.phase = "evaluate";
 	t.stalls = t.progress > t.observed ? 0 : t.stalls + 1;
 	t.observed = t.progress;
-	const stop = t.recovery.pending.length
-		? "Unconfirmed tool outcome"
-		: t.failures >= settings.maxFailures
-			? "Repeated failures"
-			: t.round >= (settings.maxCycles ?? defaults.cycles)
-				? "Continuation limit"
-				: settings.budgetMinutes &&
-						now - t.since >= settings.budgetMinutes * 60000
-					? "Time budget exhausted"
-					: t.stalls >= (settings.maxStalls ?? defaults.stalls)
-						? "No verified progress"
-						: null;
+	const stop =
+		budgetStop(t.usage, settings) ??
+		(t.recovery.pending.length
+			? "Unconfirmed tool outcome"
+			: t.failures >= settings.maxFailures
+				? "Repeated failures"
+				: t.round >= (settings.maxCycles ?? defaults.cycles)
+					? "Continuation limit"
+					: settings.budgetMinutes &&
+							now - t.since >= settings.budgetMinutes * 60000
+						? "Time budget exhausted"
+						: t.stalls >= (settings.maxStalls ?? defaults.stalls)
+							? "No verified progress"
+							: null);
+	if (t.stalls && !stop)
+		adapt(
+			t,
+			"No milestone or criterion advanced. Split the next step or change approach.",
+		);
 	if (stop) {
 		rest(t, stop, undefined, true);
 		return false;

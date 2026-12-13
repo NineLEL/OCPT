@@ -5,6 +5,7 @@ import { sidebar } from "./presentation.js";
 import { current } from "./store.js";
 import { z } from "zod";
 import { Runtime, tail } from "./runtime.js";
+import { IntakeError } from "./intake.js";
 import { running } from "./state.js";
 import type { Store } from "./store.js";
 
@@ -51,6 +52,8 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 				const titles: Record<string, string> = {
 					status: "Task overview",
 					cache: "Session cache",
+					usage: "AgentScope · usage",
+					spec: "Specification",
 					history: "Recent tasks",
 					capabilities: "Specialists",
 					help: "Command guide",
@@ -64,14 +67,21 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 					error = true;
 					const issue =
 						cause instanceof z.ZodError ? cause.issues[0] : undefined;
-					if (op === "start" && cause instanceof SyntaxError)
+					if (cause instanceof IntakeError) text = cause.message;
+					else if (
+						(op === "start" || op === "amend") &&
+						cause instanceof SyntaxError
+					)
 						text =
 							"Invalid task JSON. Use /ocpt start <objective> or a JSON object.";
 					else if (issue?.code === "too_big" && issue.path[0] === "objective")
 						text = `Objective exceeds ${issue.maximum} characters. Shorten it or move details into the description.`;
-					else if (op === "start" && issue)
+					else if (issue && ["start", "capture", "amend"].includes(op))
 						text =
-							"Check the task fields. Give a short objective without credentials or opaque data.";
+							"Check the scope. Limit each criterion and constraint to 600 characters and remove credentials.";
+					else if (["start", "amend", "capture", "spec"].includes(op))
+						text =
+							"Could not import scope. Check the source, permissions and extracted field sizes.";
 					else if (op === "resume")
 						text =
 							"Check /ocpt history for the task ID. Pause an active or scheduled task before transferring it.";
@@ -174,6 +184,8 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 			"session.moved",
 			"permission.replied",
 			"session.usage.updated",
+			"session.step.ended",
+			"session.step.failed",
 		],
 	});
 	void (async () => {
@@ -187,6 +199,18 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 			const id = e.data.sessionID,
 				s = r.sessions.get(id);
 			if (!s) continue;
+			if (e.type === "session.step.ended" || e.type === "session.step.failed") {
+				const { tokens, cost } = e.data;
+				if (tokens && s.task && e.created >= s.task.since)
+					r.measure(id, e.durable.seq, {
+						input: tokens.input,
+						output: tokens.output,
+						read: tokens.cache.read,
+						write: tokens.cache.write,
+						cost: cost ?? null,
+					});
+				continue;
+			}
 			if (e.type === "session.usage.updated") {
 				s.metrics.usage = {
 					input: e.data.tokens.input,

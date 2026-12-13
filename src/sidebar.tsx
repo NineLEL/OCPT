@@ -116,6 +116,37 @@ export function sidebar(
 						{data.active.join(" · ")}
 					</text>
 				)}
+				{!compact && t && (t.sections > 0 || t.strategy > 0) && (
+					<text fg={palette.muted} truncate wrapMode="none">
+						{[
+							t.sections ? `Spec · ${t.sections} parts` : "",
+							t.strategy ? `Replans ${t.strategy}` : "",
+						]
+							.filter(Boolean)
+							.join("  ")}
+					</text>
+				)}
+				{!compact && t && (t.recent !== undefined || t.cost !== undefined) && (
+					<text
+						fg={t.cacheLow ? palette.feedback.warning.base : palette.muted}
+						truncate
+						wrapMode="none"
+					>
+						{[
+							t.recent !== undefined
+								? `${t.cacheLow ? "Low cache" : "Recent"} ${t.recent.toFixed(1)}%`
+								: "",
+							t.cost !== undefined ? `$${t.cost.toFixed(4)}` : "",
+						]
+							.filter(Boolean)
+							.join(" · ")}
+					</text>
+				)}
+				{!compact && !!t?.budget && (
+					<text fg={palette.muted} maxHeight={2} truncate>
+						{t.budget}
+					</text>
+				)}
 				{!compact && (
 					<text fg={palette.muted}>
 						{total && tokens

@@ -5,7 +5,6 @@ import { type Runtime, wakeText } from "./runtime.js";
 import {
 	beginVerification,
 	close,
-	create,
 	rest,
 	resume,
 	running,
@@ -14,19 +13,86 @@ import {
 	verify,
 } from "./state.js";
 import { current } from "./store.js";
+import {
+	intake,
+	IntakeError,
+	specPage,
+	amend,
+	inspectSource,
+	changedSource,
+} from "./intake.js";
+import { budgetStop } from "./usage.js";
 
-import { describe, help, line, labels } from "./presentation.js";
+import { describe, help, line, labels, usageReport } from "./presentation.js";
 export async function command(r: Runtime, id: string, input: string) {
 	const [op = "", ...args] = input.trim().split(/\s+/),
 		arg = input.trim().slice(op.length).trim();
 	const s = await r.restore(id),
 		router = s.router;
+	await s.metering;
 	const active = () =>
 		`Specialists: ${[...router.active.keys()].join(", ") || "none"} · Auto routing ${router.auto ? "on" : "off"}`;
 	switch (op) {
 		case "":
 		case "help":
 			return help;
+		case "usage": {
+			const task =
+				s.task ??
+				(await r.store.load()).tasks.findLast((t) => t.session === id);
+			return usageReport(task, s.metrics, r.settings);
+		}
+		case "spec": {
+			const t =
+				s.task ??
+				(await r.store.load()).tasks.findLast((task) => task.session === id);
+			if (!t?.spec) return "No linked specification in this session.";
+			if (arg === "check") {
+				if (terminal(t))
+					return "This task is closed. Start a new objective to import an updated source.";
+				if (!(await inspectSource(r, id, t)))
+					return t.spec.changed
+						? "Source restored. Use /ocpt amend to accept the current contents."
+						: "Source matches the saved specification.";
+				return "Source changed. Review it before using /ocpt amend <replacement>.";
+			}
+			if (arg)
+				return (
+					specPage(t, Number(arg))
+						.text?.split("\n")
+						.map((row) => line(row, 1600))
+						.join("\n") ?? ""
+				);
+			return [
+				`${t.spec.kind} · ${t.spec.text.length} characters`,
+				...t.spec.sections.map((title, i) => `${i}  ${line(title)}`),
+				"/ocpt spec <index> · /ocpt spec check",
+			].join("\n");
+		}
+		case "amend": {
+			if (!s.task || terminal(s.task))
+				throw new IntakeError(
+					"Start or resume an objective before amending it.",
+				);
+			if (!s.task.waiting)
+				throw new IntakeError(
+					"Use /ocpt pause first. Amend replaces the scope, plan and evidence.",
+				);
+			const prior = s.task;
+			const replacement = await intake(r, id, arg);
+			await r.change(id, (t) => {
+				if (
+					t.id !== prior.id ||
+					!t.waiting ||
+					t.revision !== prior.revision + 1
+				)
+					throw new IntakeError(
+						"Task changed during import; check /ocpt status.",
+					);
+				amend(t, replacement);
+			});
+			return "Scope replaced. Review /ocpt status, then /ocpt resume.";
+		}
 		case "cache": {
 			const usage = s.metrics.usage;
 			if (!usage?.cache)
@@ -98,14 +164,10 @@ export async function command(r: Runtime, id: string, input: string) {
 		}
 	}
 	if (op === "pause" || op === "stop") s.interrupt();
-	if (op === "start") {
+	if (op === "start" || op === "capture") {
 		if (s.task && !terminal(s.task))
 			return "One open task per session. Use /ocpt status or /ocpt resume.";
-		const t = create(
-			id,
-			arg.startsWith("{") ? JSON.parse(arg) : { objective: arg },
-			r.settings,
-		);
+		const t = await intake(r, id, arg, op === "capture");
 		await router.infer(t.objective).catch(() => {
 			s.warning = "Specialist unavailable.";
 		});
@@ -122,6 +184,30 @@ export async function command(r: Runtime, id: string, input: string) {
 		const candidate = arg
 			? tasks.find((t) => t.id === arg)
 			: current(tasks, id);
+		if (
+			candidate &&
+			!terminal(candidate) &&
+			(candidate.waiting || candidate.session !== id)
+		) {
+			const budget = budgetStop(candidate.usage, r.settings);
+			if (budget)
+				throw new IntakeError(
+					`${budget}. Review /ocpt usage and adjust the configured limit.`,
+				);
+			if (candidate.spec?.changed)
+				throw new IntakeError(
+					"Use /ocpt amend to accept the changed specification.",
+				);
+			if (
+				candidate.spec?.kind === "file" &&
+				(await (candidate.session === id
+					? inspectSource(r, id, candidate)
+					: changedSource(r, id, candidate)))
+			)
+				throw new IntakeError(
+					"Markdown source changed. Review and use /ocpt amend @path.md in the owning session.",
+				);
+		}
 		if (candidate && candidate.session !== id && running(candidate)) {
 			const original = await r.host.session
 				.get({ sessionID: candidate.session })
@@ -176,6 +262,13 @@ export async function command(r: Runtime, id: string, input: string) {
 		else return "Start a task first or set the default in plugin options.";
 		return `Mode: ${selected}`;
 	} else if (op === "schedule") {
+		if (
+			s.task &&
+			(budgetStop(s.task.usage, r.settings) || s.task.spec?.kind === "file")
+		)
+			throw new IntakeError(
+				"Review the budget or use manual resume for a linked Markdown task.",
+			);
 		const at = Date.parse(arg);
 		if (
 			s.task?.mode !== "maximum" ||
@@ -232,6 +325,17 @@ export async function command(r: Runtime, id: string, input: string) {
 			? "Task cancelled. See /ocpt history."
 			: "Paused. Continue with /ocpt resume.";
 	} else if (op === "attest") {
+		if (
+			s.task?.spec?.kind === "file" &&
+			!terminal(s.task) &&
+			!s.task.spec.changed &&
+			(await inspectSource(r, id, s.task))
+		)
+			throw new IntakeError("Markdown source changed. Amend before attesting.");
+		if (s.task?.spec?.changed)
+			throw new IntakeError(
+				"Amend the changed specification before attesting.",
+			);
 		const i = Number(args[0]);
 		if (!Number.isInteger(i)) throw Error("Need criterion index");
 		return describe(
@@ -248,8 +352,13 @@ export async function command(r: Runtime, id: string, input: string) {
 			}),
 			r.settings.maxCycles,
 		);
-	} else if (op === "verify") await r.change(id, beginVerification);
-	else return help;
+	} else if (op === "verify") {
+		if (s.task && budgetStop(s.task.usage, r.settings))
+			throw new IntakeError(
+				"Budget reached. Review /ocpt usage before requesting more work.",
+			);
+		await r.change(id, beginVerification);
+	} else return help;
 	const t = s.task;
 	if (!t) throw Error("No task");
 	try {

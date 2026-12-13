@@ -15,7 +15,11 @@ Optional integrations observed during implementation: [AFT](https://github.com/c
 - `npm run test:tui` uses the real OpenTUI test renderer and a fixture client. The sidebar was also checked in an isolated Windows OpenCode 2.5.1 terminal with a paused objective, `/ocpt status`, specialist activation and cancellation. OpenCode provides the optional Solid and OpenTUI peers. Development pins the renderer versions used by the SDK. The server does not import the renderer.
 - Strict `tsc --noEmit`, build, Biome lint and formatting checks. No live model/provider was used for these checks. This does not certify end-to-end model behavior, real scheduled delivery or a joint session with every optional plugin. Experimental idle scheduling is tested with host-shaped fixtures; if the idle hook cannot register use manual continuation. No provider is guaranteed to use a tool correctly.
 
-## Input reuse benchmark
+### 0.3 integration boundaries
+
+Tests use local files and a real isolated OpenCode server for persisted scope amendments and recovery. Public GitHub responses, host permission denials, session capture, step events, metering and model decisions use fixtures. Native sidebar tests cover specification and cost readouts. No test sends private specifications to an external service. No new runtime package or model-facing tool is required.
+
+## Input reuse benchmark (0.2 baseline)
 
 `npm run bench` uses the same small invoice objective and V2 fixture as the 0.1.1 baseline. On Windows with Node 26.12.1 the first reminder fell from 121 to 58 characters, and the first status result from 1,396 to 1,115. With that result visible, OCPT added zero messages and zero characters on the next ordinary tool step, versus one message and 148 characters before. Over ten such steps, the initial reminder, status and additional reminders total 1,173 instead of 2,997 characters (61% less). This comparison excludes the fixed tool schema, other plugins, tool call arguments, message framing, and the underlying conversation. It measures plugin text, not provider cache hits, tokens, or billing.
 

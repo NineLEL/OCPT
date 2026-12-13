@@ -19,6 +19,12 @@ const card = z.strictObject({
 			limit: z.number(),
 			focus: z.string(),
 			hint: z.string(),
+			sections: z.number(),
+			strategy: z.number(),
+			recent: z.number().optional(),
+			cost: z.number().optional(),
+			cacheLow: z.boolean().optional(),
+			budget: z.string().optional(),
 		})
 		.nullable(),
 });

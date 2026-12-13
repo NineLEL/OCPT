@@ -1,7 +1,9 @@
-import { modes } from "./config.js";
+import { modes, type Options } from "./config.js";
+import type { Metrics } from "./observe.js";
+import { budgetLabel, cacheWarning, rolling, rate } from "./usage.js";
 import type { Card } from "./rpc.js";
 import type { Runtime } from "./runtime.js";
-import { terminal, type Task } from "./state.js";
+import { ready, terminal, type Task } from "./state.js";
 
 export const labels = {
 	CREATED: "Created",
@@ -42,9 +44,7 @@ export function taskView(
 ): NonNullable<Card["task"]> {
 	const closed = terminal(t),
 		paused = t.waiting?.reason === "Paused by user";
-	const next = t.plan.find(
-		(step) => !step.done && step.depends.every((i) => t.plan[i]?.done),
-	);
+	const next = t.plan[ready(t)[0] ?? -1];
 	const inspect =
 		t.recovery.uncertain || (!!t.waiting && !!t.recovery.pending.length);
 	let focus = "";
@@ -57,7 +57,13 @@ export function taskView(
 		else if (t.phase === "plan") focus = "Plan the first step";
 	}
 	return {
-		label: paused ? "Paused" : labels[t.status],
+		label: paused
+			? "Paused"
+			: t.strategy.reason && !closed && !t.waiting
+				? "Adapting"
+				: labels[t.status],
+		strategy: t.strategy.changes,
+		sections: t.spec?.sections.length ?? 0,
 		tone:
 			t.status === "COMPLETED"
 				? "success"
@@ -82,6 +88,15 @@ export function taskView(
 export function sidebar(r: Runtime, id: string, task?: Task): Card {
 	const s = r.sessions.get(id);
 	const view = task ? taskView(task, r.settings.maxCycles) : null;
+	if (view && task) {
+		view.budget = budgetLabel(task.usage, r.settings) || undefined;
+		view.cacheLow = cacheWarning(task.usage, r.settings.cacheWarningPercent);
+		view.recent = rolling(task.usage);
+		view.cost =
+			task.usage.priced === task.usage.steps && task.usage.steps
+				? task.usage.cost
+				: undefined;
+	}
 	if (view && task && !s?.task && !terminal(task) && !task.waiting) {
 		view.label = "Interrupted";
 		view.tone = "warning";
@@ -97,6 +112,15 @@ export function describe(t: Task, maxCycles?: number) {
 	return [
 		`${v.label} · ${v.mode} · ${v.cycle}/${v.limit} continuations`,
 		line(t.objective),
+		...(t.spec
+			? [`Source   ${t.spec.kind} · ${v.sections} sections · /ocpt spec`]
+			: []),
+		...(t.strategy.reason ? [`Replan   ${t.strategy.reason}`] : []),
+		...(v.strategy
+			? [
+					`Strategy changes   ${v.strategy} · ${line(t.strategy.last ?? "Scope amended")}`,
+				]
+			: []),
 		"",
 		v.steps ? `Plan   ${v.done}/${v.steps} steps` : "Plan   No milestones set",
 		...t.plan.map((step) => `${step.done ? "✓" : "○"}  ${line(step.label)}`),
@@ -121,9 +145,59 @@ export function describe(t: Task, maxCycles?: number) {
 	].join("\n");
 }
 
+export function usageReport(
+	t: Task | undefined,
+	m: Metrics,
+	settings: Options,
+) {
+	const u = t?.usage;
+	const recent = u && rolling(u);
+	const session = [...m.calls.values()].reduce((a, b) => a + b, 0);
+	return [
+		"Objective · observed model steps",
+		...(u?.steps
+			? [
+					`${u.steps} requests · ${u.input} uncached · ${u.output} output`,
+					`${u.read} cached · ${u.write} cache writes`,
+					u.priced
+						? `Cost $${u.cost.toFixed(5)} · ${u.priced}/${u.steps} priced`
+						: "Cost unavailable",
+					recent === undefined
+						? "Cache unavailable"
+						: `Rolling cache ${recent.toFixed(1)}% · last ${u.window.length}`,
+					u.window
+						.map((x) =>
+							rate(x) === undefined ? "–" : `${rate(x)?.toFixed(0)}%`,
+						)
+						.join("  "),
+					cacheWarning(u, settings.cacheWarningPercent)
+						? "Low cache reuse across 3 consecutive requests"
+						: "",
+				]
+			: ["No step usage reported yet."]),
+		...(u && budgetLabel(u, settings)
+			? [`Budget   ${budgetLabel(u, settings)}`]
+			: []),
+		"Session · observed tools since load",
+		`${session} calls · ${m.failures} errors · ${m.loops} loops`,
+		`${m.repeatedReads} repeated reads · ${m.repeatedSearches} repeated searches`,
+		...[...m.toolMs]
+			.sort((a, b) => b[1] - a[1])
+			.slice(0, 6)
+			.map(([name, ms]) => `${name}   ${Math.round(ms)} ms`),
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
 export const help = [
 	"Start a task",
 	"  /ocpt start <objective>    Begin persistent work",
+	"  /ocpt start @SPEC.md       Or @issue://owner/repo/42",
+	"  /ocpt capture              Last user text only",
+	"  /ocpt spec [index|check]   Read or compare scope",
+	"  /ocpt amend <replacement>  Replace paused scope",
+	"  /ocpt usage                Objective cost and cache trend",
 	"  /ocpt status               Plan, checks and blockers",
 	"  /ocpt history              Recent task IDs",
 	"  /ocpt cache                Session token usage",

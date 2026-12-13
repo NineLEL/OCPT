@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
-import { digest, invalidate, rest, savePoint, type Task } from "./state.js";
+import {
+	adapt,
+	digest,
+	invalidate,
+	rest,
+	savePoint,
+	type Task,
+} from "./state.js";
 import type { Options } from "./config.js";
 
 export type Observation = {
@@ -153,6 +160,11 @@ export function after(t: Task, event: Observation, settings: Options) {
 	}
 	if (failure) {
 		t.failures++;
+		if (check || !pending)
+			adapt(
+				t,
+				"A tool failed. Isolate the cause, try an independent step or propose a revised plan.",
+			);
 		if (check) invalidate(t);
 		if (pending && !check) {
 			t.recovery.uncertain = true;
@@ -180,6 +192,8 @@ export function after(t: Task, event: Observation, settings: Options) {
 				/\bexit code[: ]+0\b/i.test(output) ||
 				passedTests(output);
 	if (success) {
+		delete t.strategy.reason;
+		delete t.strategy.deferred;
 		t.proofs = [
 			...t.proofs.slice(-11),
 			{
@@ -195,6 +209,14 @@ export function after(t: Task, event: Observation, settings: Options) {
 }
 
 export class Metrics {
+	private starts = new Map<string, number>();
+	toolMs = new Map<string, number>();
+	repeatedReads = 0;
+	repeatedSearches = 0;
+	start(id: string) {
+		if (this.starts.size >= 256) this.starts.clear();
+		this.starts.set(id, performance.now());
+	}
 	calls = new Map<string, number>();
 	repeats = 0;
 	failures = 0;
@@ -212,9 +234,31 @@ export class Metrics {
 		cache?: { read: number; write: number };
 	};
 	observe(e: Observation) {
+		const start = this.starts.get(e.id);
+		if (start !== undefined) {
+			this.toolMs.set(
+				e.tool,
+				(this.toolMs.get(e.tool) ?? 0) + performance.now() - start,
+			);
+			this.starts.delete(e.id);
+		}
 		this.calls.set(e.tool, (this.calls.get(e.tool) ?? 0) + 1);
-		const hash = digest(`${e.tool}:${JSON.stringify(e.input)}`);
-		if (this.seen.has(hash)) this.repeats++;
+		// A changed shell description or UI label is not a new read/search.
+		const input =
+			e.input && typeof e.input === "object" && !Array.isArray(e.input)
+				? Object.fromEntries(
+						Object.entries(e.input)
+							.filter(([k]) => k !== "description")
+							.sort(([a], [b]) => a.localeCompare(b)),
+					)
+				: e.input;
+		const hash = digest(`${e.tool}:${JSON.stringify(input)}`);
+		if (this.seen.has(hash)) {
+			this.repeats++;
+			if (/^(read|aft_zoom|aft_outline)$/.test(e.tool)) this.repeatedReads++;
+			if (/^(grep|glob|aft_search|ast_grep_search)$/.test(e.tool))
+				this.repeatedSearches++;
+		}
 		if (this.seen.size >= 256) this.seen.clear();
 		this.seen.add(hash);
 		this.streak = this.last === hash ? this.streak + 1 : 1;

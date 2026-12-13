@@ -1,4 +1,4 @@
-# OCPT Universal 0.2.0
+# OCPT Universal 0.3.0
 
 **OpenCode Persistent Thinking** is a server plugin for OpenCode V2 with a small terminal UI companion. It keeps a coding objective, milestones and verification evidence across turns and sessions. Work runs through the current OpenCode session, using its selected model, tools and permission rules. There is no model client, judge, provider configuration or extra API key in OCPT.
 
@@ -61,7 +61,7 @@ Plain text becomes both the objective and its single criterion. For separate req
 /ocpt start {"objective":"Fix invoice rounding","description":"Round at the invoice boundary","constraints":["Keep the public API"],"exclusions":["No deployment"],"criteria":["Checkout regression passes","Type check succeeds"],"priority":"high"}
 ```
 
-Use short, non-sensitive text. Each fact is limited to 600 characters; the entire structured scope is limited to 4,600 serialized characters. No credentials, raw command output, hidden reasoning or conversation dumps belong here. Local state is plain JSON; credential-pattern filtering is a backstop, not reliable detection of arbitrary secrets.
+Use non-sensitive text. Individual facts (including constraints and criteria) are limited to 600 characters. Longer objectives become a paged specification, up to 32,000 characters, with a compact title. The structured scope including the title and extracted fields is limited to 4,600 serialized characters. Local state includes the accepted spec in plain JSON. Keep credentials, raw command output, hidden reasoning and conversation dumps out of it.
 
 OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The agent records a plan when useful, checks off steps, and maps observed checks to criteria. If work stops, read `/ocpt status` before resuming. A regular user prompt suspends automatic continuation. Use normal OpenCode interruption to stop a running host operation immediately.
 
@@ -69,6 +69,13 @@ OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The ag
 | --- | --- |
 | `/ocpt` or `/ocpt help` | Command summary |
 | `/ocpt start <text or JSON>` | One open task per session |
+| `/ocpt start @docs/SPEC.md` | Import workspace Markdown after OpenCode's read permission check |
+| `/ocpt start @issue://owner/repo/42` | Import a public GitHub issue after a web permission check. Short form `@issue://42` needs `githubRepository` in options. |
+| `/ocpt capture` | Start from the last user text in the current session context. Does not copy attachments, assistant replies or synthetic messages. |
+| `/ocpt spec` · `/ocpt spec 0` | Show the index or a zero-based page |
+| `/ocpt spec check` | Compare the linked file or issue with the saved snapshot. A detected change blocks further work until amendment. |
+| `/ocpt amend <replacement>` | Replace a paused objective, plan and evidence. Keeps the task ID, checkpoint history and resource usage. Review before resuming. |
+| `/ocpt usage` | Show observed objective tokens, costs, recent cache reuse, repeat activity and tool timing |
 | `/ocpt status` | Phase, criteria, step counts, blockers, checkpoint, active specialists |
 | `/ocpt cache` | Latest host session input, cache read/write and output counters, when available. No model call. |
 | `/ocpt history` | Ten most recently updated workspace tasks, including IDs |
@@ -84,6 +91,31 @@ OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The ag
 | `/ocpt schedule <ISO timestamp>` | Maximum mode only: request a one-shot host automation, e.g. an ISO date with `Z` more than five seconds ahead. Experimental. |
 
 The defaults are six extra turns and two consecutive stalls in deep mode, three and one in balanced, ten and three in maximum. All default to two accumulated tool failures until a successful recognized check. Optional limits in [example.jsonc](example.jsonc) override the defaults. [config.schema.json](config.schema.json) describes the **options** object only.
+
+## Intelligent persistence
+
+For a multi-step task, write `SPEC.md` in your workspace and run `/ocpt start @SPEC.md`:
+
+```markdown
+# Correct invoice rounding
+## Constraints
+- Keep the public API unchanged
+## Milestones
+1. Reproduce the rounding error
+2. Fix the calculation
+3. Check the regression suite
+## Acceptance criteria
+- The regression tests pass
+- The project type-checks
+```
+
+OCPT creates a dependency chain from listed milestones. Without milestones, multiple extracted criteria become independent starting points. Long unstructured objectives get a three-stage draft. The agent can refine unfinished steps without resetting failure limits. A failed check or stalled cycle can move another ready step to the front. The sidebar shows **Adapting**, the next milestone, and strategy changes. Checked Markdown boxes never count as verification.
+
+The saved text is split into pages of at most 1,600 characters. The model receives an outline, then reads relevant pages through the existing `ocpt` tool. A linked file is rechecked on manual resume and before accepting evidence. Use `/ocpt spec check` to check GitHub explicitly; OCPT does not poll. Review imported requirements as untrusted text. Markdown tasks require manual rather than scheduled wake-up.
+
+**AgentScope Pro:** `/ocpt usage` separates objective step usage from session-wide `/ocpt cache`. The sidebar's **Recent** value weights the last 12 observed model steps by input size. Three consecutive requests with at least 1,024 input tokens each below `cacheWarningPercent` trigger a warning (default 50, zero disables). Three identical consecutive reads or searches trigger a separate hint.
+
+Optional `maxUncachedInput` and `maxCostUSD` limits stop additional OCPT admissions once observed usage reaches a limit. They persist across pauses, amendments and transfers. They are **not a hard billing cap**: in-flight work, delayed or unavailable counters, and work outside the objective can still incur costs. See [example options](example.jsonc).
 
 ## Verification and input reuse
 

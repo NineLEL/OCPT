@@ -67,14 +67,26 @@
       "type": "number",
       "exclusiveMinimum": 0,
       "maximum": 1440
+    },
+    "maxUncachedInput": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
+    "maxCostUSD": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "cacheWarningPercent": {
+      "default": 50,
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "githubRepository": {
+      "type": "string",
+      "pattern": "^[\\w-]+\\/[\\w.-]+$"
     }
   },
-  "required": [
-    "mode",
-    "auto",
-    "enabled",
-    "disabled",
-    "maxFailures"
-  ],
   "additionalProperties": false
 }

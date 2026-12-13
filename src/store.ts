@@ -15,7 +15,7 @@ import {
 } from "./state.js";
 
 const format = z
-	.strictObject({ version: z.literal(2), tasks: z.array(schema) })
+	.strictObject({ version: z.literal(3), tasks: z.array(schema) })
 	.superRefine(({ tasks }, ctx) => {
 		const owners = new Set<string>(),
 			ids = new Set<string>();
@@ -37,7 +37,7 @@ type Data = z.infer<typeof format>;
 class FutureVersion extends Error {}
 function decode(raw: string): Data {
 	const value = JSON.parse(raw);
-	if (value?.version > 2)
+	if (value?.version > 3)
 		throw new FutureVersion("Upgrade OCPT before opening this workspace");
 	if (value?.version === 1) {
 		// Preview format: task array without per-task activation log or wake fields.
@@ -49,7 +49,11 @@ function decode(raw: string): Data {
 		value.version = 2;
 	} else if (value?.checksum !== digest(JSON.stringify(value.tasks)))
 		throw Error("Checksum mismatch");
-	return format.parse({ version: value.version, tasks: value.tasks });
+	// v3 adds optional spec, planning metadata and observed usage. Parse defaults after validating the old checksum.
+	return format.parse({
+		version: value.version === 2 ? 3 : value.version,
+		tasks: value.tasks,
+	});
 }
 function encode(data: Data) {
 	return JSON.stringify({
@@ -130,7 +134,7 @@ export class Store {
 			throw Error(
 				"Damaged OCPT state; preserve tasks.json and backup for repair",
 			);
-		return { version: 2 as const, tasks: [] as Task[] };
+		return { version: 3 as const, tasks: [] as Task[] };
 	}
 	async write<T>(mutate: (tasks: Task[]) => T): Promise<T> {
 		const directory = join(this.path, "..");

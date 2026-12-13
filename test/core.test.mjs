@@ -162,8 +162,8 @@ test("v1 migration supplies new fields; unknown versions never downgrade", async
 	delete old.recovery.scheduled;
 	await writeFile(store.path, JSON.stringify({ version: 1, tasks: [old] }));
 	await store.change("a", (x) => update(x, { decision: "Use existing API" }));
-	assert.equal(JSON.parse(await readFile(store.path, "utf8")).version, 2);
-	await writeFile(store.path, '{"version":3}');
+	assert.equal(JSON.parse(await readFile(store.path, "utf8")).version, 3);
+	await writeFile(store.path, '{"version":4}');
 	await assert.rejects(store.load(), /Upgrade/);
 });
 test("independent store instances serialize competing updates without losing steps", async (t) => {

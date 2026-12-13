@@ -8,6 +8,10 @@
 
 **No evidence or blocked verification.** Finish dependencies and inspect any uncertain action. Run a relevant recognized foreground test through the host. A zero exit code without a positive test summary, a skipped-only run, or background admission cannot verify a test. Let edits finish before running checks; edits during a user interruption also revoke earlier evidence. Receipts are single-use, and the newest 12 are retained. If your runner isn't recognized, check the result yourself and submit `/ocpt attest 0 <observation>` using the index from status. Repeat for other criteria. If the project changed outside the task, recheck before attesting.
 
+**Source changed.** The stored scope remains a snapshot. Review the current source, then use `/ocpt amend @docs/SPEC.md` in the owning paused session. This replaces prior scope, milestones and evidence. Re-check `/ocpt status` before resuming. Use a workspace-relative `.md` path. GitHub imports support public issues only; if rate limited, import a local Markdown copy instead.
+
+**Usage or budget warning.** `/ocpt usage` shows observed objective steps, not all session activity. Missing prices and tokens cannot be inferred. Adjust an exhausted `maxCostUSD` or `maxUncachedInput` option and reload the plugin before resuming. Pausing or amending does not reset usage. A low cache warning is informational; check recent large inputs or a changed model before attributing it to a plugin.
+
 **Already running.** Repeated `/ocpt resume` requests do not enqueue another turn. If the idle hook is unavailable and the previous turn ended without recording a wait, use `/ocpt pause` followed by `/ocpt resume` after checking for outstanding work.
 
 **After a crash.** Open the same directory and workspace. Use `/ocpt history`, then `/ocpt resume <id>` in an empty session or resume the original. A live owner should pause first. Inspect the actual outcome of interrupted work. A stale local lock can take about 15 seconds to expire; retry after that interval. Do not manually remove an active writer's lock. A directory rename or workspace-ID change produces a separate namespace.

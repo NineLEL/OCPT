@@ -29,6 +29,8 @@ import {
 	type Task,
 } from "./state.js";
 import { Store, current } from "./store.js";
+import { inspectSource, specPage } from "./intake.js";
+import { budgetStop, cacheWarning, record, type UsageStep } from "./usage.js";
 
 // Only the outgoing message tail can vary. Never rewrite history, system or tools.
 export function tail(e: SessionContext, text: string) {
@@ -119,6 +121,7 @@ export class SessionState {
 		this.armed = false;
 		this.generation++;
 	}
+	metering: Promise<void> = Promise.resolve();
 }
 export class Runtime {
 	readonly sessions = new Map<string, SessionState>();
@@ -192,6 +195,37 @@ export class Runtime {
 				if (running(t)) rest(t, reason);
 			});
 	}
+	measure(id: string, seq: number, row: UsageStep) {
+		const s = this.sessions.get(id);
+		if (!s?.task || !running(s.task)) return;
+		const owner = s.task.id;
+		s.metering = s.metering
+			.then(async () => {
+				if (
+					this.closed ||
+					s.task?.id !== owner ||
+					!running(s.task) ||
+					seq <= (s.task.usage.sequence ?? -1)
+				)
+					return;
+				let warning = false;
+				const threshold = this.settings.cacheWarningPercent;
+				await this.change(id, (t) => {
+					if (!running(t)) return;
+					const already = cacheWarning(t.usage, threshold);
+					if (record(t.usage, seq, row))
+						warning = !already && cacheWarning(t.usage, threshold);
+				});
+				if (warning)
+					void this.notice(
+						id,
+						`Cache below ${threshold}% for 3 requests. See /ocpt usage.`,
+					).catch(() => {});
+			})
+			.catch(() => {
+				if (s.task?.id === owner && running(s.task)) this.unavailable(id);
+			});
+	}
 	async prompt(id: string, text: string) {
 		const s = await this.restore(id);
 		if (s.task && running(s.task))
@@ -228,6 +262,16 @@ export class Runtime {
 				) {
 					t.recovery.scheduled = null;
 					t.recovery.wakeAt = null;
+					const stop = budgetStop(t.usage, this.settings);
+					if (stop || t.spec?.changed) {
+						rest(
+							t,
+							stop ?? "Specification changed. Review scope.",
+							undefined,
+							true,
+						);
+						return;
+					}
 					resume(t, id);
 				}
 			});
@@ -298,7 +342,11 @@ export class Runtime {
 				return;
 			}
 			if (!reuse) parts.push("Call ocpt action=status before acting.");
-			if (t.failures || t.stalls)
+			if (t.strategy.reason)
+				parts.push(
+					"Try a shorter stage. Use status for ready alternatives; revise pending steps or report a concrete blocker.",
+				);
+			else if (t.failures || t.stalls)
 				parts.push(
 					"Use one shorter stage and a different approach; stop if still blocked.",
 				);
@@ -331,6 +379,7 @@ export class Runtime {
 		s.armed = false;
 		const generation = s.generation;
 		try {
+			await s.metering;
 			const pending = await this.host.permission.list({ sessionID: id });
 			if (generation !== s.generation || this.closed) return;
 			const t = await this.change(id, (x) => {
@@ -358,6 +407,8 @@ export class Runtime {
 		}
 	}
 	async send(t: Task, text: string) {
+		if (budgetStop(t.usage, this.settings))
+			throw Error("Objective budget reached");
 		await this.host.session.synthetic({
 			sessionID: t.session,
 			id: `msg_ocpt${t.id.replaceAll("-", "")}_${t.revision}_${t.cycles}`,
@@ -371,6 +422,8 @@ export class Runtime {
 	async before(e: ToolHooks["execute.before"]) {
 		const s = this.sessions.get(e.sessionID),
 			t = s?.task;
+		if (s && ((t && running(t)) || s.router.active.has("AgentScope")))
+			s.metrics.start(e.id);
 		if (!s || !risk(e.tool, e.input)) return;
 		if (e.tool === "plannotator" && t?.waiting && !terminal(t)) return;
 		if (s.suspended) throw Error("OCPT suspended; wait for user direction");
@@ -402,8 +455,21 @@ export class Runtime {
 	async after(e: ToolHooks["execute.after"]) {
 		const s = this.sessions.get(e.sessionID);
 		if (!s) return;
-		if ((s.task && running(s.task)) || s.router.active.has("AgentScope"))
-			s.metrics.observe(e);
+		const observing =
+			(s.task && running(s.task)) || s.router.active.has("AgentScope");
+		if (observing) s.metrics.observe(e);
+		if (
+			observing &&
+			s.metrics.streak === 3 &&
+			/^(read|grep|glob|aft_search|aft_zoom|aft_outline|ast_grep_search)$/.test(
+				e.tool,
+			)
+		) {
+			void this.notice(
+				e.sessionID,
+				"Three identical reads or searches. Reuse earlier results or narrow the query.",
+			).catch(() => {});
+		}
 		if (!s.task || terminal(s.task) || e.tool === "ocpt") return;
 		if (!running(s.task) && !s.task.recovery.pending.includes(digest(e.id)))
 			return;
@@ -421,6 +487,13 @@ export class Runtime {
 			.parse(value);
 		if (x.action === "status") {
 			const task = s.task;
+			if (x.data !== undefined && x.data !== "{}") {
+				if (!task || !running(task)) throw Error("No active task");
+				const { section } = z
+					.strictObject({ section: z.int().nonnegative() })
+					.parse(JSON.parse(x.data));
+				return specPage(task, section);
+			}
 			const result =
 				task && running(task)
 					? {
@@ -435,6 +508,14 @@ export class Runtime {
 		}
 		const data = JSON.parse(x.data ?? "{}");
 		if (x.action === "update") {
+			await s.metering;
+			if (
+				s.task?.spec?.kind === "file" &&
+				running(s.task) &&
+				data?.criterion !== undefined &&
+				(await inspectSource(this, id, s.task))
+			)
+				throw Error("Source changed; review and amend before verifying.");
 			const t = await this.change(id, (task) => update(task, data));
 			return {
 				status: t.status,

@@ -20,6 +20,13 @@ export const options = z.strictObject({
 	maxFailures: count.default(2),
 	maxStalls: count.optional(),
 	budgetMinutes: z.number().positive().max(1440).optional(),
+	maxUncachedInput: z.int().positive().optional(),
+	maxCostUSD: z.number().positive().optional(),
+	cacheWarningPercent: z.number().min(0).max(100).default(50),
+	githubRepository: z
+		.string()
+		.regex(/^[\w-]+\/[\w.-]+$/)
+		.optional(),
 });
 export type Options = z.infer<typeof options>;
 export const modes = {

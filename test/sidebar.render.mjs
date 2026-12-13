@@ -118,6 +118,24 @@ test("native sidebar renders progress, changes live, collapses and clears on ses
 	await view.waitForFrame((text) => !text.includes("OCPT"));
 });
 
+test("AgentScope displays a low-cache warning, objective budget and spec size in the native sidebar", async (t) => {
+	const f = await fixture(t, { maxUncachedInput: 10000 });
+	await f.cmd(`start # Check totals\n${"Invoice requirements. ".repeat(65)}`);
+	for (let i = 1; i <= 3; i++)
+		f.r.measure("s", i, {
+			input: 1500,
+			read: 500,
+			write: 0,
+			output: 12,
+			cost: 0.01,
+		});
+	await f.r.session("s").metering;
+	const { view } = await mount(t, f, 36);
+	const frame = await view.waitForFrame((text) => text.includes("Low cache"));
+	for (const term of ["Spec", "25.0%", "$0.0300", "4500/10000", "75.0%"])
+		assert.ok(frame.includes(term), frame);
+});
+
 test("a session without work has no card, while a specialist alone gets a compact header", async (t) => {
 	const f = await fixture(t);
 	const get = f.rpc.sidebar;

@@ -13,6 +13,11 @@
         // Optional overrides (otherwise the mode decides cycles and stalls).
         "maxCycles": 6,
         "maxStalls": 2,
+        // Optional per-objective limits for automatic continuation:
+        // "maxUncachedInput": 100000,
+        // "maxCostUSD": 3,
+        // "githubRepository": "owner/repo",
+        "cacheWarningPercent": 50,
         "budgetMinutes": 45
       }
     }

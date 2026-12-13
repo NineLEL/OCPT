@@ -91,10 +91,19 @@ try {
 	console.log(
 		"PASS registered command recovered interrupted task on standalone host",
 	);
+	const scope = "Check checkout totals. ".repeat(60);
+	invoke(`amend ${scope}`);
+	const amended = (await store.load()).tasks[0];
+	assert.equal(amended.spec?.text, scope.trim());
+	assert.equal(amended.plan.length, 3);
+	assert.equal(amended.status, "WAITING");
+	console.log(
+		"PASS long objective amended and planned without starting a model turn",
+	);
 	invoke("stop");
 	assert.equal((await store.load()).tasks[0].status, "CANCELLED");
 	console.log(
-		"PASS a second server process cancelled the same task without model generation",
+		"PASS a fresh server process cancelled the same task without model generation",
 	);
 } finally {
 	await rm(dir, { recursive: true, force: true, maxRetries: 3 });

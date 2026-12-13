@@ -78,7 +78,10 @@ test("human-readable errors and guide headings do not echo invalid input", async
 	assert.equal(invalid.error, true);
 	assert.match(invalid.text, /JSON/);
 	assert.doesNotMatch(invalid.text, /private input/);
-	assert.match((await ask(`start ${"a ".repeat(310)}`)).text, /600 characters/);
+	assert.match(
+		(await ask(`start ${"a ".repeat(16001)}`)).text,
+		/32000 characters/,
+	);
 	assert.equal((await ask("status")).title, "Task overview");
 	assert.equal(f.sent.length, 0);
 });
