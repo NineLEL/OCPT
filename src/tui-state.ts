@@ -2,9 +2,11 @@ import type { Context } from "@opencode/plugin/tui/plugin";
 import { createSignal } from "solid-js";
 import {
 	type ActionResult,
+	type BrainSearchResult,
 	type Card,
 	channel,
 	type Inspection,
+	type InspectTaskResult,
 } from "./rpc.js";
 
 export type SidebarTab = "overview" | "plan" | "brain" | "tools";
@@ -42,6 +44,20 @@ type RpcClient = {
 		input: { sessionID: string; command: string },
 		options?: { location?: { directory?: string } },
 	) => Promise<ActionResult>;
+	brainSearch?: (
+		input: {
+			sessionID: string;
+			query: string;
+			category?: string;
+			status?: string;
+			limit?: number;
+		},
+		options?: { location?: { directory?: string } },
+	) => Promise<BrainSearchResult>;
+	inspectTask?: (
+		input: { sessionID: string; taskId: string },
+		options?: { location?: { directory?: string } },
+	) => Promise<InspectTaskResult>;
 	events?: {
 		on: (
 			name: "changed" | "notice",
@@ -84,6 +100,19 @@ export interface TuiStore {
 		command: string,
 		options?: { silent?: boolean },
 	): Promise<ActionResult | undefined>;
+	searchBrain(
+		sessionID: string,
+		params: {
+			query: string;
+			category?: string;
+			status?: string;
+			limit?: number;
+		},
+	): Promise<BrainSearchResult | undefined>;
+	inspectTask(
+		sessionID: string,
+		taskId: string,
+	): Promise<InspectTaskResult | undefined>;
 	dispose(): void;
 }
 
@@ -303,6 +332,39 @@ export function createTuiStore(ctx: Context): TuiStore {
 		}
 	};
 
+	const searchBrain = async (
+		sessionID: string,
+		params: {
+			query: string;
+			category?: string;
+			status?: string;
+			limit?: number;
+		},
+	): Promise<BrainSearchResult | undefined> => {
+		const rpc = getRpc();
+		if (!rpc.brainSearch) return undefined;
+		return rpc
+			.brainSearch(
+				{ sessionID, ...params },
+				{ location: { directory: directoryFor(sessionID) } },
+			)
+			.catch(() => undefined);
+	};
+
+	const inspectTask = async (
+		sessionID: string,
+		taskId: string,
+	): Promise<InspectTaskResult | undefined> => {
+		const rpc = getRpc();
+		if (!rpc.inspectTask) return undefined;
+		return rpc
+			.inspectTask(
+				{ sessionID, taskId },
+				{ location: { directory: directoryFor(sessionID) } },
+			)
+			.catch(() => undefined);
+	};
+
 	return {
 		ctx,
 		panelTab,
@@ -336,6 +398,8 @@ export function createTuiStore(ctx: Context): TuiStore {
 		openPanel,
 		togglePanel,
 		runAction,
+		searchBrain,
+		inspectTask,
 		dispose() {
 			disposed = true;
 			for (const entry of entries.values()) {

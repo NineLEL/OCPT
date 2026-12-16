@@ -7,6 +7,59 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.7.0] - 2026-12-16
+
+### Highlights
+
+OCPT **0.7.0** completes the end-to-end human and agent workflows around Project Brain, specialist delegation, and verification while introducing portable team knowledge, deterministic Markdown handoff reports, workflow templates, workspace-configurable verification and guardrail profiles, terminal task archival, deeper local specialist analyzers, and a modularized Mission Control v2 TUI. Everything remains 100% local, provider-neutral, prompt-cache safe, and free of hidden LLM calls.
+
+### What's New
+
+#### Portable Project Brain & Complete Human/Agent Resolution Flows
+- **Manual Memory Authoring, Verification & Dispute Resolution (`src/brain.ts`, `src/commands.ts`, `src/runtime.ts`):** Added `/ocpt memory add <category> <title> :: <content>` (or JSON) to seed authoritative workspace rules directly, `/ocpt memory verify <id>` (and `ocpt action=memory op="verify"`) to re-fingerprint linked files and restore stale memories, `/ocpt memory resolve <keepId> <dropId> [reason]` (and `ocpt action=memory op="resolve"`) to resolve contradictions cleanly, and `/ocpt memory prune --apply` to remove safe stale/rejected/duplicate candidates while preserving disputed entries for explicit review.
+- **Project Brain Export & Import (`src/export.ts`, `src/commands.ts`):** Added `/ocpt memory export [md|json] [@file]` and `/ocpt memory import @file.json` with workspace-relative path validation, OpenCode read/write permission checks, secret filtering, deduplication, and automatic local file re-fingerprinting so teams can share verified workspace knowledge cleanly.
+- **Human Specialist Conflict Resolution (`src/commands.ts`):** Added `/ocpt resolve <idA> <idB> <resolution>` (and bare `/ocpt resolve` to list open conflicts) so users can directly reconcile blocking specialist disagreements without waiting for another model turn.
+
+#### Deterministic Handoff Reports & Workflow Templates
+- **Task Handoff / PR Summary Reports (`src/export.ts`, `src/commands.ts`):** Added `/ocpt export [task-id] [@file.md]` to render a structured, secret-sanitized Markdown report covering objective scope, constraints, milestones, verification receipts, structured decisions, rejected approaches, specialist synthesis, and AgentScope telemetry.
+- **Workflow Task Templates (`src/templates.ts`, `src/intake.ts`, `src/dialogs.tsx`):** Added `/ocpt start --template <bugfix|feature|refactor|audit|migration> <objective>` (plus an interactive template picker in `OCPT: Start New Objective…`) to pre-seed tailored milestones, constraints, criteria, and safe specialist recommendations.
+
+#### Configurable Profiles & Task Store Archival
+- **Workspace Verification & Guardrail Profiles (`src/config.ts`, `config.schema.json`, `example.jsonc`, `src/observe.ts`, `src/state.ts`):** Added optional `verification.extraChecks`, `verification.sharedConfigPatterns`, `guardrails.allowHighImpact`, and `guardrails.extraHighImpact` options using safe literal/prefix matching so teams can customize recognized check runners, global invalidation triggers, and high-impact command rules in `opencode.jsonc`.
+- **Atomic Terminal Task Archival (`src/store.ts`, `src/commands.ts`):** Added `Store.archiveTerminal(keepRecent)` and `/ocpt history archive [keepN]` (plus automatic archival when closed tasks exceed 60 on `/ocpt start`) to move older terminal tasks into `tasks.archive.json`, keeping per-tool atomic writes fast as workspace history grows.
+
+#### Mission Control v2, Read-Only Search/Inspect RPCs & Deeper Specialists
+- **Server-Backed Brain Search & Past-Task Inspection (`src/rpc.ts`, `src/index.ts`, `src/tui-state.ts`):** Added read-only `brainSearch` (searches all 256 memories server-side by query, category, and status) and `inspectTask` (reads active and archived tasks to inspect Markdown reports without resuming).
+- **Interactive Mission Control v2 (`src/panel.tsx`, `src/tui/tabs/*`, `src/dialogs.tsx`, `src/tui.ts`):** Modularized the 1,310-line panel into focused tab modules and added `[Export]` in Overview, inline `[Attest…]` on unverified/stale criteria and `[Spec Check]`/`[Amend…]` in Plan, `[+ Add]`, compact `[Status:all]` filter cycling, `[Clean]` confirmed prune, `[Keep This (Resolve)]` and `[Verify Fresh]` in Brain detail popups, inline `[Resolve…]` on specialist conflicts, `[Report]` and `[Archive Old]` in History, and `?` keyboard shortcut help.
+- **Deeper Local Specialist Analyzers (`src/capabilities/review.ts`, `src/capabilities/arch.ts`, `src/capabilities/tests.ts`):** Expanded `ReviewPilot` from 4 to 11 diff heuristics (dynamic `eval`/`Function`, interpolated shell/SQL, credential literals, `debugger`, `.only` markers, `@ts-ignore`/`as any`, plus `summary.sourceWithoutTests`), added `fanIn`/`fanOut`/`instability` hub scoring and transitive `impacted` module sets to `ArchGuard`, and upgraded `TestMind` to normalized path-prefix and file-stem coverage matching.
+
+### Improved
+
+- **Actionable Sanitized Tool Errors (`src/runtime.ts`, `src/index.ts`):** Introduced `SafeDispatchError` and a static safe-message allowlist so models receive exact recovery reasons (such as duplicate milestone labels, missing specialist activation, or changed source files) without leaking raw input or secrets.
+- **Single-Read Brain Snapshots (`src/brain.ts`, `src/presentation.ts`):** Replaced three separate `project-memory.json` disk reads per Mission Control inspection with a single `brain.inspectSnapshot()` load sorted newest-first.
+- **Broader Foreground Verification & Path Parsing (`src/observe.ts`):** Added recognition for `cargo clippy/check/build`, `go vet/build`, `dotnet build`, `uv run pytest`, `python3 -m pytest`, `pnpm exec`, `bunx`, `eslint`, `oxlint`, `playwright`, `mocha`, `ava`, `mypy`, `pyright`, `flake8`, and `make`/`just` checks, plus Windows backslash path normalization, `--package`/`-p`/`-k` scope targets, and wider mutated-path keys (`file_paths`, `old_path`, `new_path`, `destination`).
+
+### Fixed
+
+- **Consolidation on Manual Attestation Completion (`src/commands.ts`):** Fixed a gap where finishing a task via `/ocpt attest` did not run `consolidateExperience()`, ensuring manually attested objectives now persist their verified decisions and lessons into Project Brain.
+- **Context & Memory Refresh Sensitivity (`src/runtime.ts`):** Expanded `memKey` and `contextFingerprint` so Project Brain retrieval and `status` handoffs refresh accurately when phases, open questions, milestones, stale checks, or tool loops change, while maintaining zero extra tokens on unchanged steps.
+- **Repository Hygiene:** Removed four legacy `.tgz` build archives from the repository root (`*.tgz` remains gitignored).
+
+### Upgrade & Install
+
+- **Target Host:** OpenCode **2.5.1** · Node **22.14+**
+- **From a Git checkout:**
+  ```powershell
+  git pull
+  npm ci --ignore-scripts --no-audit --no-fund
+  npm run build
+  ```
+  Then run `/reload` inside OpenCode.
+- **From the Release tarball:** Download `ocpt-universal-0.7.0.tgz` from this GitHub Release, verify its `.sha256` checksum, install with `npm install --ignore-scripts --no-audit --no-fund ./ocpt-universal-0.7.0.tgz`, and point `opencode.jsonc` at `node_modules/ocpt-universal`.
+- **State Compatibility:** 100% backward-compatible with existing v1/v2/v3 `tasks.json` and v1 `project-memory.json` files. All new plugin options and archival features are additive with safe defaults.
+
+---
+
 ## [0.6.0] - 2026-12-16
 
 ### Highlights

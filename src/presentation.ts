@@ -1,10 +1,11 @@
+import type { ProjectMemory } from "./brain.js";
 import { manifest } from "./capabilities/registry.js";
 import { deriveNextAction, hypothesisSummary } from "./cognitive.js";
 import { capability, modes, type Options } from "./config.js";
 import { assessEvidenceQuality, detectConflicts } from "./delegation.js";
 import { diagnose } from "./diagnostics.js";
 import { Metrics } from "./observe.js";
-import type { Card, Inspection } from "./rpc.js";
+import type { Card, Inspection, MemoryView } from "./rpc.js";
 import type { Runtime } from "./runtime.js";
 import { ready, running, terminal, type Task } from "./state.js";
 import { budgetLabel, cacheWarning, rate, rolling } from "./usage.js";
@@ -231,6 +232,32 @@ export function sidebar(r: Runtime, id: string, task?: Task): Card {
 	return { active: [...(s?.router.active.keys() ?? [])], task: view };
 }
 
+export function toMemoryView(entry: ProjectMemory): MemoryView {
+	return {
+		id: entry.id,
+		category: entry.category,
+		status: entry.status,
+		outcome: entry.outcome,
+		title: line(entry.title, 104),
+		content: line(entry.content, 360),
+		confidence: entry.confidence,
+		tags: entry.tags.slice(0, 8),
+		files: entry.files.slice(0, 8),
+		symbols: entry.symbols.slice(0, 8),
+		evidence: entry.evidence.slice(0, 6).map((ev) => ({
+			type: ev.type,
+			reference: line(ev.reference, 140),
+			summary: ev.summary ? line(ev.summary, 140) : undefined,
+			provenance: ev.provenance,
+			observedAt: ev.observedAt,
+		})),
+		relatedIds: entry.relatedIds.slice(0, 6),
+		contradictsIds: entry.contradictsIds.slice(0, 6),
+		staleReason: entry.staleReason ? line(entry.staleReason, 140) : undefined,
+		updatedAt: entry.updatedAt,
+	};
+}
+
 export async function inspectSession(
 	r: Runtime,
 	id: string,
@@ -251,17 +278,14 @@ export async function inspectSession(
 		view.canPause = false;
 		view.canResume = true;
 	}
-	const [brainStats, allMemories, pruneList] = await Promise.all([
-		r.brain.stats().catch(() => ({
-			total: 0,
-			limit: 256,
-			byCategory: {},
-			byStatus: {},
-			recent: [],
-		})),
-		r.brain.list().catch(() => []),
-		r.brain.pruneCandidates().catch(() => []),
-	]);
+	const brainSnap = await r.brain.inspectSnapshot(48).catch(() => ({
+		total: 0,
+		limit: 256,
+		byCategory: {},
+		byStatus: {},
+		pruneCount: 0,
+		recent: [],
+	}));
 	const activeSet = new Set(s?.router.active.keys() ?? []);
 	const disabledSet = new Set(s?.router.disabled ?? r.settings.disabled);
 	const auto = s?.router.auto ?? r.settings.auto;
@@ -454,36 +478,12 @@ export async function inspectSession(
 				.map((h) => ({ name: h.name, reason: h.reason })),
 		},
 		brain: {
-			total: brainStats.total,
-			limit: brainStats.limit,
-			byCategory: brainStats.byCategory,
-			byStatus: brainStats.byStatus,
-			pruneCount: pruneList.length,
-			recent: allMemories.slice(0, 48).map((entry) => ({
-				id: entry.id,
-				category: entry.category,
-				status: entry.status,
-				outcome: entry.outcome,
-				title: line(entry.title, 104),
-				content: line(entry.content, 360),
-				confidence: entry.confidence,
-				tags: entry.tags.slice(0, 8),
-				files: entry.files.slice(0, 8),
-				symbols: entry.symbols.slice(0, 8),
-				evidence: entry.evidence.slice(0, 6).map((ev) => ({
-					type: ev.type,
-					reference: line(ev.reference, 140),
-					summary: ev.summary ? line(ev.summary, 140) : undefined,
-					provenance: ev.provenance,
-					observedAt: ev.observedAt,
-				})),
-				relatedIds: entry.relatedIds.slice(0, 6),
-				contradictsIds: entry.contradictsIds.slice(0, 6),
-				staleReason: entry.staleReason
-					? line(entry.staleReason, 140)
-					: undefined,
-				updatedAt: entry.updatedAt,
-			})),
+			total: brainSnap.total,
+			limit: brainSnap.limit,
+			byCategory: brainSnap.byCategory,
+			byStatus: brainSnap.byStatus,
+			pruneCount: brainSnap.pruneCount,
+			recent: brainSnap.recent.map(toMemoryView),
 		},
 		telemetry: {
 			steps: u?.steps ?? 0,
@@ -622,19 +622,21 @@ export function usageReport(
 
 export const help = [
 	"Start a task",
-	"  /ocpt start <objective>    Begin persistent work",
+	"  /ocpt start [--template bugfix|feature|refactor|audit|migration] <objective>",
 	"  /ocpt start @SPEC.md       Or @issue://owner/repo/42",
 	"  /ocpt capture              Last user text only",
 	"  /ocpt spec [index|check]   Read or compare scope",
 	"  /ocpt amend <replacement>  Replace paused scope",
+	"  /ocpt export [id] [@file]  Markdown handoff / PR report",
 	"  /ocpt usage                Objective cost and cache trend",
 	"  /ocpt status               Plan, checks and blockers",
-	"  /ocpt history              Recent task IDs",
+	"  /ocpt history [archive N]  Recent tasks or archive old closed tasks",
 	"  /ocpt cache                Session token usage",
 	"",
 	"Control the run",
 	"  pause · resume [task-id] · stop",
 	"  mode deep|balanced|maximum",
+	"  resolve <idA> <idB> <why>  Resolve specialist conflict",
 	"  schedule <ISO time>        Maximum mode only",
 	"",
 	"Verify the result",
@@ -643,7 +645,7 @@ export const help = [
 	"",
 	"Cognitive & memory",
 	"  think [auto|on|off]        Inspect or set thinking mode",
-	"  memory [search|show|forget|prune]  Workspace Project Brain",
+	"  memory [add|search|show|verify|resolve|forget|prune|export|import]",
 	"",
 	"Specialists",
 	"  capabilities · enable <name> · disable <name>",

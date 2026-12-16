@@ -5,6 +5,7 @@ import type {
 	Inspection,
 	MemoryView,
 } from "./rpc.js";
+import { TEMPLATE_NAMES, TEMPLATES } from "./templates.js";
 import type { TuiStore } from "./tui-state.js";
 import {
 	ActionChip,
@@ -270,21 +271,52 @@ export function showMemoryDetailDialog(
 				</box>
 			</scrollbox>
 			<Divider palette={palette} width={58} />
-			<box flexDirection="row" justifyContent="space-between">
-				<ActionChip
-					label="[Forget Memory]"
-					palette={palette}
-					tone="error"
-					onClick={() => {
-						dialog.clear();
-						void confirmAndRun(ctx, store, sessionID, {
-							title: "Forget Project Brain Memory?",
-							message: `Permanently remove "${memory.title}" (${memory.id}) from Project Brain?`,
-							command: `memory forget ${memory.id}`,
-							confirmLabel: "Forget",
-						});
-					}}
-				/>
+			<box flexDirection="row" justifyContent="space-between" flexWrap="wrap">
+				<box flexDirection="row" gap={1} flexWrap="wrap">
+					{memory.status === "disputed" && memory.contradictsIds.length > 0 && (
+						<ActionChip
+							label="[Keep This (Resolve)]"
+							palette={palette}
+							tone="success"
+							onClick={() => {
+								const dropId = memory.contradictsIds[0];
+								if (!dropId) return;
+								dialog.clear();
+								void confirmAndRun(ctx, store, sessionID, {
+									title: "Resolve Contradiction?",
+									message: `Keep "${memory.title}" (${memory.id}) as authoritative and supersede ${dropId}?`,
+									command: `memory resolve ${memory.id} ${dropId} Resolved via Mission Control`,
+									confirmLabel: "Keep This",
+								});
+							}}
+						/>
+					)}
+					{memory.status === "stale" && (
+						<ActionChip
+							label="[Verify Fresh]"
+							palette={palette}
+							tone="info"
+							onClick={() => {
+								dialog.clear();
+								void store.runAction(sessionID, `memory verify ${memory.id}`);
+							}}
+						/>
+					)}
+					<ActionChip
+						label="[Forget Memory]"
+						palette={palette}
+						tone="error"
+						onClick={() => {
+							dialog.clear();
+							void confirmAndRun(ctx, store, sessionID, {
+								title: "Forget Project Brain Memory?",
+								message: `Permanently remove "${memory.title}" (${memory.id}) from Project Brain?`,
+								command: `memory forget ${memory.id}`,
+								confirmLabel: "Forget",
+							});
+						}}
+					/>
+				</box>
 				<ActionChip
 					label="[Close]"
 					palette={palette}
@@ -705,6 +737,29 @@ export async function openStartDialog(
 	sessionID: string,
 ): Promise<void> {
 	if (!ctx.ui?.dialog?.prompt) return;
+	let templateFlag = "";
+	if (ctx.ui.dialog.select) {
+		const picked = await ctx.ui.dialog.select({
+			title: "OCPT · Objective Template",
+			placeholder: "Choose a workflow preset or Custom…",
+			options: [
+				{
+					title: "Custom / Freeform",
+					value: "",
+					description: "Plain text, JSON, @SPEC.md, or @issue://owner/repo/42",
+					category: "Templates",
+				},
+				...TEMPLATE_NAMES.map((name) => ({
+					title: TEMPLATES[name].label,
+					value: name,
+					description: TEMPLATES[name].description,
+					category: "Templates",
+				})),
+			],
+		});
+		if (picked === undefined) return;
+		if (picked) templateFlag = `--template ${picked} `;
+	}
 	const objective = await ctx.ui.dialog.prompt({
 		title: "OCPT · Start Objective",
 		description:
@@ -713,7 +768,216 @@ export async function openStartDialog(
 	});
 	const trimmed = objective?.trim();
 	if (!trimmed) return;
-	await store.runAction(sessionID, `start ${trimmed}`);
+	await store.runAction(sessionID, `start ${templateFlag}${trimmed}`);
+}
+
+export async function openAttestDialog(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+	index: number,
+	criterionLabel: string,
+): Promise<void> {
+	if (!ctx.ui?.dialog?.prompt) return;
+	const evidence = await ctx.ui.dialog.prompt({
+		title: `OCPT · Attest Criterion [${index}]`,
+		description: `Record manual verification evidence for: ${criterionLabel}`,
+		placeholder:
+			"e.g. Verified manually in staging terminal; all edge cases pass",
+	});
+	const trimmed = evidence?.trim();
+	if (!trimmed) return;
+	await store.runAction(sessionID, `attest ${index} ${trimmed}`);
+}
+
+export async function openAmendDialog(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+	currentSource?: string,
+): Promise<void> {
+	if (!ctx.ui?.dialog?.prompt) return;
+	const replacement = await ctx.ui.dialog.prompt({
+		title: "OCPT · Amend Paused Objective",
+		description:
+			"Provide replacement objective text, JSON, or @SPEC.md / @issue://… (pause first if active).",
+		placeholder: currentSource
+			? `@${currentSource}`
+			: "Updated objective or @SPEC.md",
+		value: currentSource ? `@${currentSource}` : "",
+	});
+	const trimmed = replacement?.trim();
+	if (!trimmed) return;
+	await store.runAction(sessionID, `amend ${trimmed}`);
+}
+
+export async function openAddMemoryDialog(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+): Promise<void> {
+	if (!ctx.ui?.dialog?.prompt) return;
+	let category = "convention";
+	if (ctx.ui.dialog.select) {
+		const picked = await ctx.ui.dialog.select({
+			title: "Project Brain · Memory Category",
+			placeholder: "Choose a category for this workspace fact…",
+			options: [
+				{
+					title: "Decision",
+					value: "decision",
+					description: "Architectural or design choice",
+					category: "Categories",
+				},
+				{
+					title: "Constraint",
+					value: "constraint",
+					description: "Invariant, API boundary, or non-negotiable rule",
+					category: "Categories",
+				},
+				{
+					title: "Convention",
+					value: "convention",
+					description: "Coding, naming, or workflow standard",
+					category: "Categories",
+				},
+				{
+					title: "Architecture",
+					value: "architecture",
+					description: "Module layout or dependency contract",
+					category: "Categories",
+				},
+				{
+					title: "Known Issue",
+					value: "known_issue",
+					description: "Recurring pitfall or sharp edge",
+					category: "Categories",
+				},
+				{
+					title: "Testing",
+					value: "testing",
+					description: "Verification command or test fixture note",
+					category: "Categories",
+				},
+				{
+					title: "Lesson",
+					value: "lesson",
+					description: "Verified takeaway from prior work",
+					category: "Categories",
+				},
+			],
+		});
+		if (!picked) return;
+		category = picked;
+	}
+	const title = await ctx.ui.dialog.prompt({
+		title: `Project Brain · New ${category} Title`,
+		description: "Short summary title for this workspace memory.",
+		placeholder: "e.g. Never mutate system prompt prefix",
+	});
+	if (!title?.trim()) return;
+	const content = await ctx.ui.dialog.prompt({
+		title: `Project Brain · ${title.trim().slice(0, 48)}`,
+		description: "Authoritative details and rationale (never include secrets).",
+		placeholder: "Explain the rule, invariant, or verified finding…",
+	});
+	if (!content?.trim()) return;
+	await store.runAction(
+		sessionID,
+		`memory add ${category} ${title.trim()} :: ${content.trim()}`,
+	);
+}
+
+export async function openResolveConflictDialog(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+	taskIds: readonly [string, string],
+	roles: readonly [string, string],
+): Promise<void> {
+	if (!ctx.ui?.dialog?.prompt) return;
+	const resolution = await ctx.ui.dialog.prompt({
+		title: `Resolve Conflict · ${roles[0]} vs ${roles[1]}`,
+		description: `Record the authoritative decision reconciling ${taskIds[0]} and ${taskIds[1]}.`,
+		placeholder: "e.g. Adopt Reviewer's safer boundary check and add unit test",
+	});
+	const trimmed = resolution?.trim();
+	if (!trimmed) return;
+	await store.runAction(
+		sessionID,
+		`resolve ${taskIds[0]} ${taskIds[1]} ${trimmed}`,
+	);
+}
+
+export function showShortcutsDialog(ctx: Context): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	const lines = [
+		"Mission Control Panel Shortcuts (when panel is open):",
+		"  1  Overview tab       4  Specialists tab",
+		"  2  Plan tab           5  Telemetry tab",
+		"  3  Brain tab          6  History tab",
+		"  ?  Show this shortcuts guide",
+		"",
+		"Command Palette Actions:",
+		"  OCPT: Toggle Mission Control Panel",
+		"  OCPT: Quick Actions…",
+		"  OCPT: Start New Objective… (with template picker)",
+		"  OCPT: Pause or Resume Objective",
+		"  OCPT: Switch Execution Mode…",
+		"  OCPT: Manage Specialists…",
+		"",
+		"Slash Commands:",
+		"  /ocpt start [--template bugfix|feature|refactor|audit|migration] <goal>",
+		"  /ocpt export [task-id] [@report.md] · /ocpt resolve <idA> <idB> <why>",
+		"  /ocpt memory [add|search|verify|resolve|prune --apply|export|import]",
+		"  /ocpt history archive [keepRecent]",
+	];
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: "OCPT · Keyboard Shortcuts & Guide",
+			message: lines.join("\n"),
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			backgroundColor={palette.surface}
+			paddingLeft={2}
+			paddingRight={2}
+			paddingTop={1}
+			paddingBottom={1}
+			gap={1}
+		>
+			<text fg={palette.text}>
+				<b>◆ OCPT · Shortcuts & Quick Reference</b>
+			</text>
+			<Divider palette={palette} width={58} />
+			<scrollbox maxHeight={18} width="100%">
+				<box flexDirection="column">
+					{lines.map((row) => (
+						<text
+							fg={row.endsWith(":") ? palette.text : palette.muted}
+							wrapMode="word"
+						>
+							{row.endsWith(":") ? <b>{row}</b> : row || " "}
+						</text>
+					))}
+				</box>
+			</scrollbox>
+			<Divider palette={palette} width={58} />
+			<box flexDirection="row" justifyContent="flex-end">
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
 }
 
 export async function openModeDialog(

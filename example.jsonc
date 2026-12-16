@@ -37,6 +37,23 @@
           "allowParallelInvestigations": true,
           "allowParallelImplementations": false,
           "requireEvidence": true
+        },
+        // Optional workspace verification & guardrail overrides:
+        "verification": {
+          "extraChecks": [
+            // { "prefix": "just test", "category": "test" }
+          ],
+          "sharedConfigPatterns": [
+            // "prisma/schema.prisma"
+          ]
+        },
+        "guardrails": {
+          "allowHighImpact": [
+            // "git commit"
+          ],
+          "extraHighImpact": [
+            // "terraform apply"
+          ]
         }
       }
     }

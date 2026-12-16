@@ -26,6 +26,49 @@ const rules = [
 		severity: "low",
 		confidence: "low",
 	},
+	{
+		pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/,
+		issue: "dynamic code evaluation; verify input trust boundary",
+		severity: "high",
+		confidence: "high",
+	},
+	{
+		pattern: /\b(?:exec|execSync)\s*\(\s*`[^`]*\$\{/,
+		issue: "interpolated shell command; prefer parameterized execFile/spawn",
+		severity: "high",
+		confidence: "high",
+	},
+	{
+		pattern: /\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{/i,
+		issue: "interpolated SQL query; verify parameterization",
+		severity: "high",
+		confidence: "medium",
+	},
+	{
+		pattern:
+			/(?:api[_-]?key|secret|token|password)\s*[:=]\s*["'][A-Za-z0-9_\-/.+=]{16,}["']/i,
+		issue: "potential hardcoded credential or secret literal",
+		severity: "high",
+		confidence: "medium",
+	},
+	{
+		pattern: /\b(?:it|test|describe)\.only\s*\(/,
+		issue: "focused test marker (.only) may skip the rest of the suite",
+		severity: "medium",
+		confidence: "high",
+	},
+	{
+		pattern: /^\+\s*debugger\b/,
+		issue: "leftover debugger statement",
+		severity: "medium",
+		confidence: "high",
+	},
+	{
+		pattern: /@ts-(?:ignore|nocheck)\b|\bas\s+any\b/,
+		issue: "type safety bypass; confirm necessity and add narrow guard",
+		severity: "low",
+		confidence: "medium",
+	},
 ];
 export function analyze(data: unknown) {
 	const { diff, previous } = z
@@ -44,10 +87,13 @@ export function analyze(data: unknown) {
 		confidence: string;
 	}> = [];
 	let file = "",
-		line = 0;
+		line = 0,
+		addedLines = 0;
+	const changedFiles = new Set<string>();
 	for (const row of diff.split(/\r?\n/)) {
 		if (row.startsWith("+++ ")) {
 			file = row.slice(4).replace(/^b\//, "");
+			if (file && file !== "/dev/null") changedFiles.add(file);
 			continue;
 		}
 		const start = row.match(/^@@ .*?\+(\d+)/);
@@ -55,7 +101,8 @@ export function analyze(data: unknown) {
 			line = Number(start[1]);
 			continue;
 		}
-		if (row.startsWith("+"))
+		if (row.startsWith("+") && !row.startsWith("+++")) {
+			addedLines++;
 			for (const [rank, rule] of rules.entries())
 				if (rule.pattern.test(row))
 					findings.push({
@@ -67,10 +114,24 @@ export function analyze(data: unknown) {
 						severity: rule.severity,
 						confidence: rule.confidence,
 					});
+		}
 		if (/^[+ ]/.test(row)) line++;
 	}
+	const isTestFile = (p: string) =>
+		/(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[a-z0-9]+$/i.test(p);
+	const isSourceFile = (p: string) =>
+		/\.(?:ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|cs)$/i.test(p) && !isTestFile(p);
+	const hasAnyTestChange = [...changedFiles].some(isTestFile);
+	const sourceWithoutTests = hasAnyTestChange
+		? []
+		: [...changedFiles].filter(isSourceFile);
 	return {
 		findings: findings.sort((a, b) => a.rank - b.rank),
+		summary: {
+			filesChanged: changedFiles.size,
+			addedLines,
+			sourceWithoutTests,
+		},
 		recheck: previous.map((id) => ({
 			id,
 			match: findings.some((f) => f.id === id)

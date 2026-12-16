@@ -1,10 +1,12 @@
 import * as Plugin from "@opencode/plugin/promise/plugin";
+import { memoryCategory, memoryStatus } from "./brain.js";
 import { command } from "./commands.js";
+import { formatTaskReport } from "./export.js";
 import { channel } from "./rpc.js";
-import { inspectSession, sidebar } from "./presentation.js";
+import { inspectSession, line, sidebar, toMemoryView } from "./presentation.js";
 import { current } from "./store.js";
 import { z } from "zod";
-import { Runtime, tail } from "./runtime.js";
+import { Runtime, SafeDispatchError, tail } from "./runtime.js";
 import { IntakeError } from "./intake.js";
 import { running } from "./state.js";
 import type { Store } from "./store.js";
@@ -18,9 +20,50 @@ const commandTitles: Record<string, string> = {
 	capabilities: "Capabilities",
 	think: "Cognitive state",
 	memory: "Project Brain",
+	resolve: "Conflict resolution",
+	export: "Task handoff report",
 	help: "Command guide",
 	"": "Command guide",
 };
+
+const SAFE_ERROR_PREFIXES = [
+	"Duplicate milestone label",
+	"Use earlier dependency indices",
+	"Replan limit reached",
+	"Invalid or blocked milestone",
+	"Resolve pending work before verifying",
+	"Need an outstanding criterion and a fresh successful check",
+	"Provide observed proof and concise result",
+	"No interrupted action to reconcile",
+	"Supply the revised plan with the strategy",
+	"Condense milestones to 3600 characters",
+	"No open task",
+	"No running task",
+	"No active task",
+	"Verified memory requires direct evidence",
+	"Resolve disputed memory before verifying",
+	"Memory not found",
+	"Referenced file missing",
+	"Concurrent delegation limit",
+	"Worker limit",
+	"Overlapping write scope",
+	"Delegation task not found",
+	"Retry limit",
+	"Delegation is disabled",
+];
+
+function formatToolError(cause: unknown): string {
+	if (cause instanceof SafeDispatchError) {
+		return `OCPT rejected request: ${cause.message}`;
+	}
+	if (cause instanceof Error) {
+		const msg = cause.message.trim();
+		if (SAFE_ERROR_PREFIXES.some((prefix) => msg.startsWith(prefix))) {
+			return `OCPT rejected request: ${msg.slice(0, 180)}`;
+		}
+	}
+	return "OCPT rejected request: check data schema, session, dependencies, proof IDs and task state. Never include secrets.";
+}
 
 async function runUserCommand(r: Runtime, sessionID: string, raw: string) {
 	const op = raw.trim().split(/\s+/)[0] ?? "";
@@ -91,6 +134,64 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 		action: async ({ sessionID, command: raw }) => {
 			const res = await runUserCommand(r, sessionID, raw);
 			return { ok: res.ok, title: res.title, text: res.text };
+		},
+		brainSearch: async ({ query, category, status, limit }) => {
+			const catParsed =
+				category && category !== "all"
+					? memoryCategory.safeParse(category)
+					: undefined;
+			const statusParsed =
+				status && status !== "all" ? memoryStatus.safeParse(status) : undefined;
+			const all = await r.brain.list().catch(() => []);
+			const q = query.trim();
+			if (!q) {
+				const filtered = all
+					.filter(
+						(m) =>
+							(!catParsed?.success || m.category === catParsed.data) &&
+							(!statusParsed?.success || m.status === statusParsed.data),
+					)
+					.toSorted(
+						(a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+					);
+				return {
+					total: filtered.length,
+					results: filtered.slice(0, limit).map(toMemoryView),
+				};
+			}
+			const hits = await r.brain
+				.search(q, {
+					limit: Math.min(limit, 20),
+					category: catParsed?.success ? catParsed.data : undefined,
+					status: statusParsed?.success ? statusParsed.data : undefined,
+					includeRejected: true,
+					includeStale: true,
+					includeDisputed: true,
+					trackAccess: false,
+				})
+				.catch(() => []);
+			return {
+				total: hits.length,
+				results: hits.map((h) => toMemoryView(h.memory)),
+			};
+		},
+		inspectTask: async ({ taskId }) => {
+			const { tasks } = await r.store.load();
+			let found = tasks.find((t) => t.id === taskId || t.id.startsWith(taskId));
+			if (!found) {
+				const archived = await r.store.loadArchive().catch(() => []);
+				found = archived.find(
+					(t) => t.id === taskId || t.id.startsWith(taskId),
+				);
+			}
+			if (!found) {
+				return { found: false, title: "Task not found", report: "" };
+			}
+			return {
+				found: true,
+				title: line(found.objective, 72),
+				report: formatTaskReport(found, r.settings),
+			};
 		},
 	});
 	const previous = new WeakMap<object, string>();
@@ -164,10 +265,8 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 							await r.dispatch(context.sessionID, value, context.id),
 						).slice(0, 24000),
 					};
-				} catch {
-					throw Error(
-						"OCPT rejected request: check data schema, session, dependencies, proof IDs and task state. Never include secrets.",
-					);
+				} catch (cause) {
+					throw Error(formatToolError(cause));
 				}
 			},
 		}),

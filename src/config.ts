@@ -31,6 +31,39 @@ export const delegationOptions = z.strictObject({
 	allowParallelImplementations: z.boolean().default(false),
 	requireEvidence: z.boolean().default(true),
 });
+export const checkCategory = z.enum([
+	"test",
+	"typecheck",
+	"lint",
+	"build",
+	"check",
+	"validate",
+]);
+export const verificationOptions = z.strictObject({
+	extraChecks: z
+		.array(
+			z.strictObject({
+				prefix: z.string().trim().min(2).max(80),
+				category: checkCategory,
+			}),
+		)
+		.max(20)
+		.default([]),
+	sharedConfigPatterns: z
+		.array(z.string().trim().min(1).max(120))
+		.max(24)
+		.default([]),
+});
+export const guardrailOptions = z.strictObject({
+	allowHighImpact: z
+		.array(z.string().trim().min(2).max(80))
+		.max(16)
+		.default([]),
+	extraHighImpact: z
+		.array(z.string().trim().min(2).max(80))
+		.max(16)
+		.default([]),
+});
 export const options = z.strictObject({
 	mode: mode.default("deep"),
 	auto: z.boolean().default(true),
@@ -49,6 +82,10 @@ export const options = z.strictObject({
 		.optional(),
 	thinking: thinkingOptions.default(() => thinkingOptions.parse({})),
 	delegation: delegationOptions.default(() => delegationOptions.parse({})),
+	verification: verificationOptions.default(() =>
+		verificationOptions.parse({}),
+	),
+	guardrails: guardrailOptions.default(() => guardrailOptions.parse({})),
 });
 export type Options = z.infer<typeof options>;
 export const modes = {

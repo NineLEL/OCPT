@@ -47,7 +47,7 @@ Start an objective or enable a specialist to see the OCPT card in OpenCode's ses
 ```
 
 - **Sidebar card (`sidebar.content`) & quick bar (`sidebar.footer`):** Left-accented card styled with your active OpenCode theme, inline tabs for milestones/criteria, cognitive hypotheses, specialist tools, stale-check indicators, and AgentScope cache sparkline (`▁▂▃▄▅▆▇█`), plus one-click Pause/Resume and panel toggle in the sidebar footer.
-- **Mission Control panel (`session.panel`):** Full split or fullscreen interactive dashboard with six tabs and `1`–`6` keyboard shortcuts — **Overview** (objective, phase, progress, concrete next action, diagnostics, blockers), **Plan** (clickable milestones with dependency popups, verification criteria with `verified`/`stale`/`pending` badges, plan revision history), **Brain** (Project Brain explorer with category filters, search, provenance/contradiction detail popups, confirmed deletion, plus hypotheses & structured decisions), **Specialists** (one-click enable/disable, auto-routing toggle, delegated worker findings popups, unresolved conflict inspection), **Telemetry** (AgentScope cache sparkline, token breakdown, honest cost availability, continuations, tool latency chart), and **History** (session event timeline + recent workspace objectives with one-click resume).
+- **Mission Control panel (`session.panel`):** Full split or fullscreen interactive dashboard with six tabs and `1`–`6` / `?` keyboard shortcuts — **Overview** (objective, phase, progress, concrete next action, `[Export]` handoff report, diagnostics, blockers), **Plan** (clickable milestones with dependency popups, verification criteria with `verified`/`stale`/`pending` badges and inline `[Attest…]`, `[Spec Check]`/`[Amend…]`, plan revision history), **Brain** (server-backed Project Brain explorer with category & status filters, `[+ Add]`, search, provenance/contradiction detail popups with `[Keep This (Resolve)]` and `[Verify Fresh]`, confirmed deletion & safe batch `[Clean]`, plus hypotheses & structured decisions), **Specialists** (one-click enable/disable, auto-routing toggle, delegated worker findings popups, inline `[Resolve…]` conflict dialog), **Telemetry** (AgentScope cache sparkline, token breakdown, honest cost availability, continuations, tool latency chart), and **History** (session event timeline + recent workspace objectives with one-click `[Report]` inspection, `[Archive Old]`, and `[Resume]`).
 - **Prompt status pill (`prompt.footer.status`) & attention banner (`session.composer.top`):** Keeps live OCPT progress visible and clickable even when the sidebar is hidden, and surfaces a focused callout above the composer only when an objective pauses, blocks, detects a changed spec, or hits low cache reuse.
 - **Command Palette & styled dialogs:** Open OpenCode's command palette for `OCPT: Toggle Mission Control Panel`, `OCPT: Quick Actions…`, `OCPT: Start New Objective…`, `OCPT: Switch Execution Mode…`, `OCPT: Manage Specialists…`, and `OCPT: Pause or Resume Objective`. Long command outputs and item inspections open in formatted scrollable dialogs, and destructive actions (`Stop`, `Forget Memory`) require explicit confirmation.
 
@@ -73,25 +73,27 @@ OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The ag
 | Command | Effect |
 | --- | --- |
 | `/ocpt` or `/ocpt help` | Command summary |
-| `/ocpt start <text or JSON>` | One open task per session |
+| `/ocpt start [--template <name>] <text or JSON>` | One open task per session; optional presets: `bugfix`, `feature`, `refactor`, `audit`, `migration` |
 | `/ocpt start @docs/SPEC.md` | Import workspace Markdown after OpenCode's read permission check |
 | `/ocpt start @issue://owner/repo/42` | Import a public GitHub issue after a web permission check. Short form `@issue://42` needs `githubRepository` in options. |
 | `/ocpt capture` | Start from the last user text in the current session context. Does not copy attachments, assistant replies or synthetic messages. |
 | `/ocpt spec` · `/ocpt spec 0` | Show the index or a zero-based page |
 | `/ocpt spec check` | Compare the linked file or issue with the saved snapshot. A detected change blocks further work until amendment. |
 | `/ocpt amend <replacement>` | Replace a paused objective, plan and evidence. Keeps the task ID, checkpoint history and resource usage. Review before resuming. |
+| `/ocpt export [task-id] [@file.md]` | Generate a deterministic Markdown handoff / PR summary report (inline or saved to workspace) |
 | `/ocpt usage` | Show observed objective tokens, costs, recent cache reuse, repeat activity and tool timing |
 | `/ocpt status` | Phase, criteria, step counts, blockers, checkpoint, active specialists |
 | `/ocpt cache` | Latest host session input, cache read/write and output counters, when available. No model call. |
-| `/ocpt history` | Ten most recently updated workspace tasks, including IDs |
+| `/ocpt history [archive [keepN]]` | Ten most recently updated workspace tasks, or archive old closed tasks into `tasks.archive.json` |
 | `/ocpt pause` | Suspend future continuation and cancel an outstanding scheduled wake |
 | `/ocpt resume [task-id]` | Resume suspended work. Repeating this while already running in the same session queues no extra turn. Pause the old session before transferring. |
 | `/ocpt stop` | Cancel permanently; no rollback of files |
 | `/ocpt verify` | Ask the agent to check outstanding criteria on an active task with finished steps |
-| `/ocpt attest 0 <observation>` | User-supplied evidence for a zero-based criterion, including a manual check while waiting |
+| `/ocpt attest 0 <observation>` | User-supplied evidence for a zero-based criterion (consolidates verified lessons into Project Brain on completion) |
+| `/ocpt resolve <idA> <idB> <resolution>` | Resolve an active specialist delegation conflict directly |
 | `/ocpt mode balanced` | Set the current task's mode: `deep`, `balanced`, `maximum` |
 | `/ocpt think [auto\|on\|off]` | Inspect cognitive phase, complexity, hypotheses and next action, or toggle thinking mode for the current task |
-| `/ocpt memory [search\|show\|forget\|prune]` | Inspect, search, review evidence, forget, or identify stale/duplicate Project Brain entries |
+| `/ocpt memory [add\|search\|show\|verify\|resolve\|forget\|prune [--apply]\|export\|import]` | Manage, verify, resolve contradictions, prune, export (`md`/`json`), or import Project Brain knowledge |
 | `/ocpt capabilities` | List specialists, cognitive engine settings, Project Brain stats, detected context integrations, delegation roles and budgets |
 | `/ocpt enable TestMind` / `/ocpt disable TestMind` | Pin or suppress a specialist in this session |
 | `/ocpt auto [on\|off]` | Show or set intent routing, separate from task continuation |

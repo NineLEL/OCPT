@@ -27,18 +27,31 @@ function command(input: unknown) {
 		: "";
 }
 const runner =
-	/^(?:(?:npm|pnpm|bun|yarn)(?: run)? (test|check|typecheck|lint|build|validate)|node --test|(?:npx )?(vitest|jest|tsc|pytest|ruff|biome)|(?:go|cargo|dotnet) test|python -m pytest)(?=[:\s]|$)/;
+	/^(?:(?:npm|pnpm|bun|yarn)(?: run)? (test|check|typecheck|lint|build|validate)|node --test|(?:npx |pnpm exec |bunx |uv run )?(vitest|jest|tsc|pytest|ruff|biome|eslint|oxlint|playwright|mocha|ava|mypy|pyright|flake8)|(?:go|cargo|dotnet) (test|check|clippy|vet|build)|python3? -m pytest|(?:make|just) (test|check|lint|typecheck|build))(?=[:\s]|$)/;
 function category(
 	input: unknown,
+	settings?: Options,
 ): NonNullable<Task["proofs"][number]["check"]> {
-	const match = command(input).trim().match(runner);
-	switch (match?.[1] ?? match?.[2]) {
+	const cmd = command(input).trim();
+	const custom = settings?.verification?.extraChecks.find(
+		(c) => cmd === c.prefix || cmd.startsWith(`${c.prefix} `),
+	);
+	if (custom) return custom.category;
+	const match = cmd.match(runner);
+	switch (match?.[1] ?? match?.[2] ?? match?.[3] ?? match?.[4]) {
 		case "tsc":
 		case "typecheck":
+		case "mypy":
+		case "pyright":
 			return "typecheck";
 		case "lint":
 		case "ruff":
 		case "biome":
+		case "eslint":
+		case "oxlint":
+		case "clippy":
+		case "vet":
+		case "flake8":
 			return "lint";
 		case "build":
 			return "build";
@@ -58,16 +71,26 @@ function category(
 export function extractCheckScope(cmd: string): string[] | undefined {
 	const tokens = cmd.trim().split(/\s+/).slice(1);
 	const targets: string[] = [];
-	for (const tok of tokens) {
-		if (!tok || tok.startsWith("-")) continue;
+	for (let i = 0; i < tokens.length; i++) {
+		const tok = tokens[i];
+		if (!tok) continue;
+		if (tok === "--package" || tok === "-p" || tok === "-k") {
+			const next = tokens[i + 1]?.replace(/^["']|["']$/g, "");
+			if (next && !next.startsWith("-")) {
+				targets.push(next);
+				i++;
+			}
+			continue;
+		}
+		if (tok.startsWith("-")) continue;
 		if (
-			/^(?:run|test|check|typecheck|lint|build|validate|vitest|jest|tsc|pytest|ruff|biome|python|-m|--test)$/.test(
+			/^(?:run|exec|test|check|typecheck|lint|build|validate|clippy|vet|vitest|jest|tsc|pytest|ruff|biome|eslint|oxlint|playwright|mocha|ava|mypy|pyright|flake8|python|python3|-m|--test)$/.test(
 				tok,
 			)
 		)
 			continue;
-		if (/[/.]/.test(tok)) {
-			targets.push(tok.replace(/^["']|["']$/g, ""));
+		if (/[/\\.]/.test(tok)) {
+			targets.push(tok.replace(/^["']|["']$/g, "").replaceAll("\\", "/"));
 		}
 	}
 	return targets.length ? targets.slice(0, 8) : undefined;
@@ -86,12 +109,23 @@ export function extractMutatedPaths(
 	const obj = input as Record<string, unknown>;
 	const paths: string[] = [];
 
-	for (const key of ["path", "filePath", "file", "file_path", "target"]) {
+	for (const key of [
+		"path",
+		"filePath",
+		"file",
+		"file_path",
+		"target",
+		"old_path",
+		"new_path",
+		"destination",
+	]) {
 		const val = obj[key];
 		if (typeof val === "string" && val.trim()) paths.push(val.trim());
 	}
-	if (Array.isArray(obj.files)) {
-		for (const item of obj.files) {
+	for (const listKey of ["files", "file_paths"]) {
+		const arr = obj[listKey];
+		if (!Array.isArray(arr)) continue;
+		for (const item of arr) {
 			if (typeof item === "string" && item.trim()) paths.push(item.trim());
 			else if (
 				item &&
@@ -142,24 +176,50 @@ function passedTests(output: string) {
 		);
 	});
 }
-export function checkCommand(tool: string, input: unknown) {
+export function checkCommand(tool: string, input: unknown, settings?: Options) {
 	const cmd = command(input).trim();
+	const customMatch = settings?.verification?.extraChecks.some(
+		(c) => cmd === c.prefix || cmd.startsWith(`${c.prefix} `),
+	);
 	return (
 		/^(shell|bash)$/.test(tool) &&
-		runner.test(cmd) &&
+		(runner.test(cmd) || Boolean(customMatch)) &&
 		!/[\r\n;&|<>`$]/.test(cmd) &&
 		!/(?:--watch|--help|--version|--fix|--write|--list|--dry-run|--updateSnapshot|--passWithNoTests)\b/.test(
 			cmd,
 		)
 	);
 }
-export function highImpact(tool: string, input: unknown) {
+export function highImpact(tool: string, input: unknown, settings?: Options) {
 	if (/^(?:delete|remove|deploy|publish|install|push)$/.test(tool)) return true;
 	if (tool === "patch" || tool === "apply_patch")
 		return /\*\*\* (?:Delete File|Move to):/.test(JSON.stringify(input));
 	if (tool !== "bash" && tool !== "shell") return false;
+	const cmd = command(input).trim();
+	const allowList = settings?.guardrails?.allowHighImpact ?? [];
+	if (
+		allowList.some((prefix) => {
+			const clean = prefix.trim().toLowerCase();
+			return (
+				Boolean(clean) &&
+				(cmd.toLowerCase() === clean ||
+					cmd.toLowerCase().startsWith(`${clean} `))
+			);
+		})
+	) {
+		return false;
+	}
+	const extraBlocked = settings?.guardrails?.extraHighImpact ?? [];
+	if (
+		extraBlocked.some((prefix) => {
+			const clean = prefix.trim().toLowerCase();
+			return Boolean(clean) && cmd.toLowerCase().includes(clean);
+		})
+	) {
+		return true;
+	}
 	return /\b(?:rm|rmdir|del|Remove-Item|drop|deploy|publish|chmod|chown|sudo)\b|\bgit\s+(?:reset|push|clean|restore|checkout|branch\s+-[dD]|worktree\s+remove|rebase|commit)\b|\b(?:npm|bun|yarn|pnpm|pip|cargo)\s+(?:i|ci|install|add|remove|update|upgrade|uninstall)\b/i.test(
-		command(input),
+		cmd,
 	);
 }
 export function risk(tool: string, input: unknown) {
@@ -192,6 +252,7 @@ export function before(
 	id: string,
 	check = false,
 	mutatedPaths?: string[],
+	sharedConfigPatterns?: string[],
 ) {
 	if (t.recovery.uncertain)
 		throw Error(
@@ -204,7 +265,7 @@ export function before(
 		t.recovery.checks[key] =
 			!t.waiting && t.recovery.pending.every((id) => id in t.recovery.checks);
 	} else {
-		invalidate(t, mutatedPaths);
+		invalidate(t, mutatedPaths, sharedConfigPatterns);
 		savePoint(t, "Before potentially mutating action");
 	}
 	t.recovery.pending.push(key);
@@ -232,7 +293,7 @@ export function after(t: Task, event: Observation, settings: Options) {
 		/\bexit(?:ed)?(?: code| with code)?[: ]+[1-9]\d*\b|(?:#|ℹ) fail [1-9]\d*\b|\b[1-9]\d* (failed|errors?)\b|\bFailed:\s*[1-9]\d*\b|^FAIL\b/im.test(
 			output,
 		);
-	const check = checkCommand(tool, input);
+	const check = checkCommand(tool, input, settings);
 	if (t.waiting) {
 		if (pending && failure) {
 			if (check) invalidate(t);
@@ -273,7 +334,7 @@ export function after(t: Task, event: Observation, settings: Options) {
 		return;
 	if (/background task|promoted to background|no tests found/i.test(output))
 		return;
-	const checkName = category(input);
+	const checkName = category(input, settings);
 	const success =
 		checkName === "test"
 			? passedTests(output)

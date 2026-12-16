@@ -62,6 +62,7 @@ export default Plugin.define({
 					openSpecialistsDialog,
 					openStartDialog,
 					showNoticeDialog,
+					showShortcutsDialog,
 				},
 			] = await Promise.all([
 				import("./tui-state.js"),
@@ -243,6 +244,14 @@ export default Plugin.define({
 							bind: "6",
 							enabled: () => ctx.ui?.panel?.current?.()?.name === "ocpt",
 							run: () => store.setPanelTab("history"),
+						},
+						{
+							id: "ocpt.panel.help",
+							title: "Mission Control: Shortcuts Guide",
+							group: "OCPT Panel",
+							bind: "?",
+							enabled: () => ctx.ui?.panel?.current?.()?.name === "ocpt",
+							run: () => showShortcutsDialog(ctx),
 						},
 					],
 				}));

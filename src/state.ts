@@ -413,12 +413,31 @@ function pathAffectsScope(mutatedPath: string, scope: string[]): boolean {
 	});
 }
 
+function matchesSharedPattern(path: string, patterns?: string[]): boolean {
+	if (SHARED_CONFIG_RE.test(path)) return true;
+	if (!patterns?.length) return false;
+	for (const raw of patterns) {
+		const p = normalizeFilePath(raw);
+		if (!p) continue;
+		if (p.endsWith("/")) {
+			if (path.startsWith(p) || path.includes(`/${p}`)) return true;
+		} else if (path === p || path.endsWith(`/${p}`) || path.includes(p)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /**
  * Impact-aware verification invalidation.
  * - Unknown mutation paths or shared config/root files conservatively invalidate all evidence.
  * - Specific, non-shared edits preserve provably independent scoped evidence while marking affected evidence stale.
  */
-export function invalidate(t: Task, mutatedPaths?: string[]) {
+export function invalidate(
+	t: Task,
+	mutatedPaths?: string[],
+	sharedConfigPatterns?: string[],
+) {
 	t.proofs = [];
 	for (const key of Object.keys(t.recovery.checks))
 		t.recovery.checks[key] = false;
@@ -427,7 +446,8 @@ export function invalidate(t: Task, mutatedPaths?: string[]) {
 		.map(normalizeFilePath)
 		.filter(Boolean);
 	const conservativeAll =
-		cleanPaths.length === 0 || cleanPaths.some((p) => SHARED_CONFIG_RE.test(p));
+		cleanPaths.length === 0 ||
+		cleanPaths.some((p) => matchesSharedPattern(p, sharedConfigPatterns));
 
 	if (conservativeAll) {
 		t.evidence = [];

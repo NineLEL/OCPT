@@ -315,6 +315,7 @@ export interface SearchOptions {
 	limit?: number;
 	category?: MemoryCategory;
 	categories?: MemoryCategory[];
+	status?: MemoryStatus;
 	files?: string[];
 	symbols?: string[];
 	constraints?: string[];
@@ -327,6 +328,15 @@ export interface SearchOptions {
 	includeStale?: boolean;
 	includeDisputed?: boolean;
 	trackAccess?: boolean;
+}
+
+export interface BrainSnapshot {
+	total: number;
+	limit: number;
+	byCategory: Partial<Record<MemoryCategory, number>>;
+	byStatus: Partial<Record<MemoryStatus, number>>;
+	pruneCount: number;
+	recent: ProjectMemory[];
 }
 
 export interface ScoredMemory {
@@ -775,6 +785,58 @@ export class ProjectBrain {
 		});
 	}
 
+	async verify(
+		id: string,
+		workspaceDir?: string,
+		note?: string,
+	): Promise<ProjectMemory> {
+		const existing = await this.get(id);
+		if (!existing) throw Error("Memory not found");
+		if (existing.status === "disputed") {
+			throw Error("Resolve disputed memory before verifying it");
+		}
+		const refreshedFingerprints = new Map<number, string>();
+		if (workspaceDir) {
+			for (let i = 0; i < existing.evidence.length; i++) {
+				const ev = existing.evidence[i];
+				if (ev?.type !== "file") continue;
+				const fp = await fingerprintWorkspaceFile(workspaceDir, ev.reference);
+				if (!fp) {
+					throw Error(`Referenced file missing: ${ev.reference}`);
+				}
+				refreshedFingerprints.set(i, fp);
+			}
+		}
+		return this.write((data) => {
+			const m = data.memories.find((x) => x.id === id);
+			if (!m) throw Error("Memory not found");
+			const now = new Date().toISOString();
+			for (const [idx, fp] of refreshedFingerprints) {
+				const ev = m.evidence[idx];
+				if (ev) {
+					ev.contentHash = fp;
+					ev.observedAt = now;
+				}
+			}
+			if (!hasDirectVerification(m.evidence) || note) {
+				m.evidence = [
+					...m.evidence,
+					memoryEvidenceSchema.parse({
+						type: "user",
+						reference: note?.trim() || "Re-verified against current workspace",
+						provenance: "user",
+						observedAt: now,
+					}),
+				].slice(-12);
+			}
+			m.status = "verified";
+			m.staleReason = undefined;
+			m.lastVerifiedAt = now;
+			m.updatedAt = now;
+			return m;
+		});
+	}
+
 	async forget(id: string): Promise<boolean> {
 		return this.write((data) => {
 			const before = data.memories.length;
@@ -833,9 +895,13 @@ export class ProjectBrain {
 
 		const scored: ScoredMemory[] = [];
 		for (const m of data.memories) {
-			if (!opts.includeRejected && m.status === "rejected") continue;
-			if (!opts.includeStale && m.status === "stale") continue;
-			if (!includeDisputed && m.status === "disputed") continue;
+			if (opts.status) {
+				if (m.status !== opts.status) continue;
+			} else {
+				if (!opts.includeRejected && m.status === "rejected") continue;
+				if (!opts.includeStale && m.status === "stale") continue;
+				if (!includeDisputed && m.status === "disputed") continue;
+			}
 			if (opts.category && m.category !== opts.category) continue;
 			if (opts.categories?.length && !opts.categories.includes(m.category))
 				continue;
@@ -1062,16 +1128,11 @@ export class ProjectBrain {
 		return staleIds;
 	}
 
-	/**
-	 * Identify stale, rejected, disputed, low-value, or near-duplicate entries for review.
-	 * Never silently deletes verified useful entries.
-	 */
-	async pruneCandidates(): Promise<PruneCandidate[]> {
-		const data = await this.load();
+	private computePruneCandidates(memories: ProjectMemory[]): PruneCandidate[] {
 		const candidates: PruneCandidate[] = [];
 		const seenByCategory = new Map<string, ProjectMemory[]>();
 
-		for (const m of data.memories) {
+		for (const m of memories) {
 			if (m.status === "rejected") {
 				candidates.push({
 					id: m.id,
@@ -1147,22 +1208,70 @@ export class ProjectBrain {
 		return candidates;
 	}
 
-	async stats() {
+	/**
+	 * Identify stale, rejected, disputed, low-value, or near-duplicate entries for review.
+	 * Never silently deletes verified useful entries.
+	 */
+	async pruneCandidates(): Promise<PruneCandidate[]> {
 		const data = await this.load();
+		return this.computePruneCandidates(data.memories);
+	}
+
+	/**
+	 * Remove safe prune candidates (rejected, stale, low-confidence unused provisional,
+	 * near-duplicates). Disputed entries are skipped unless explicitly resolved.
+	 */
+	async pruneApply(): Promise<{ removed: string[]; skippedDisputed: number }> {
+		return this.write((data) => {
+			const candidates = this.computePruneCandidates(data.memories);
+			const removable = new Set(
+				candidates.filter((c) => c.status !== "disputed").map((c) => c.id),
+			);
+			const skippedDisputed = candidates.filter(
+				(c) => c.status === "disputed",
+			).length;
+			if (removable.size === 0) {
+				return { removed: [], skippedDisputed };
+			}
+			data.memories = data.memories.filter((m) => !removable.has(m.id));
+			for (const m of data.memories) {
+				m.contradictsIds = m.contradictsIds.filter((x) => !removable.has(x));
+				m.relatedIds = m.relatedIds.filter((x) => !removable.has(x));
+			}
+			return { removed: [...removable], skippedDisputed };
+		});
+	}
+
+	private computeStats(memories: ProjectMemory[], recentLimit = 8) {
 		const byCategory: Partial<Record<MemoryCategory, number>> = {};
 		const byStatus: Partial<Record<MemoryStatus, number>> = {};
-		for (const m of data.memories) {
+		for (const m of memories) {
 			byCategory[m.category] = (byCategory[m.category] ?? 0) + 1;
 			byStatus[m.status] = (byStatus[m.status] ?? 0) + 1;
 		}
 		return {
-			total: data.memories.length,
+			total: memories.length,
 			limit: MAX_MEMORIES,
 			byCategory,
 			byStatus,
-			recent: data.memories
+			recent: memories
 				.toSorted((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
-				.slice(0, 8),
+				.slice(0, recentLimit),
 		};
+	}
+
+	async stats() {
+		const data = await this.load();
+		return this.computeStats(data.memories, 8);
+	}
+
+	/**
+	 * Single-read snapshot for Mission Control inspection (no accessCount mutation).
+	 */
+	async inspectSnapshot(limit = 48): Promise<BrainSnapshot> {
+		const data = await this.load();
+		const s = this.computeStats(data.memories, limit);
+		const pruneCount = this.computePruneCandidates(data.memories).length;
+		return { ...s, pruneCount };
 	}
 }

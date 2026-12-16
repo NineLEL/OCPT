@@ -1,12 +1,19 @@
 import { z } from "zod";
+import { memoryCategory } from "./brain.js";
 import { nameOf } from "./capabilities/registry.js";
 import { createCognitiveState, hypothesisSummary } from "./cognitive.js";
 import { capability, mode, thinkingMode } from "./config.js";
-import { roleContracts } from "./delegation.js";
+import {
+	detectConflicts,
+	resolveDelegationConflict,
+	roleContracts,
+} from "./delegation.js";
+import { consolidateExperience } from "./diagnostics.js";
 import { type Runtime, wakeText } from "./runtime.js";
 import {
 	beginVerification,
 	close,
+	recordEvent,
 	rest,
 	resume,
 	running,
@@ -16,6 +23,14 @@ import {
 } from "./state.js";
 import { current } from "./store.js";
 import {
+	formatBrainJson,
+	formatBrainMarkdown,
+	formatTaskReport,
+	parseBrainImport,
+	readWorkspaceImport,
+	writeWorkspaceExport,
+} from "./export.js";
+import {
 	intake,
 	IntakeError,
 	specPage,
@@ -23,6 +38,7 @@ import {
 	inspectSource,
 	changedSource,
 } from "./intake.js";
+import { parseTemplatePrefix } from "./templates.js";
 import { budgetStop } from "./usage.js";
 
 import { describe, help, line, labels, usageReport } from "./presentation.js";
@@ -112,7 +128,35 @@ export async function command(r: Runtime, id: string, input: string) {
 				`Output           ${count(usage.output)}`,
 			].join("\n");
 		}
-		case "history":
+		case "export": {
+			const tasks = (await r.store.load()).tasks;
+			const targetArg = args[0] && !args[0].startsWith("@") ? args[0] : "";
+			const fileArg = args.find((a) => a.startsWith("@"))?.slice(1);
+			const task = targetArg
+				? tasks.find((t) => t.id === targetArg || t.id.startsWith(targetArg))
+				: (s.task ?? tasks.findLast((t) => t.session === id));
+			if (!task)
+				return "No matching task found. Check /ocpt history for task IDs.";
+			const report = formatTaskReport(task, r.settings);
+			if (fileArg) {
+				await writeWorkspaceExport(r, id, fileArg, report, [".md"]);
+				return `Exported task report for ${task.id} to ${fileArg}.`;
+			}
+			return report;
+		}
+		case "history": {
+			if (args[0] === "archive") {
+				const keep = args[1] ? Number(args[1]) : 30;
+				if (!Number.isInteger(keep) || keep < 0 || keep > 500) {
+					throw new IntakeError(
+						"Usage: /ocpt history archive [keepRecent 0..500]",
+					);
+				}
+				const result = await r.store.archiveTerminal(keep);
+				return result.archived
+					? `Archived ${result.archived} completed/closed task(s) to tasks.archive.json. Active store now holds ${result.remaining} task(s).`
+					: `Nothing to archive (${result.remaining} task(s) in active store, keeping ${keep} recent terminal tasks).`;
+			}
 			return (
 				(await r.store.load()).tasks
 					.toSorted((a, b) => b.updated - a.updated)
@@ -122,6 +166,7 @@ export async function command(r: Runtime, id: string, input: string) {
 					)
 					.join("\n\n") || "No tasks yet. Use /ocpt start <objective>."
 			);
+		}
 		case "status": {
 			const tasks = (await r.store.load()).tasks;
 			const t = current(tasks, id) ?? tasks.findLast((t) => t.session === id);
@@ -216,8 +261,141 @@ export async function command(r: Runtime, id: string, input: string) {
 						(m) => `${m.id} [${m.category} · ${m.status}] ${line(m.title, 72)}`,
 					),
 					"",
-					"/ocpt memory search <query> · show <id> · forget <id> · prune",
+					"/ocpt memory add <category> <title> :: <content> · search <query> · show <id>",
+					"/ocpt memory verify <id> · resolve <keepId> <dropId> [reason] · forget <id>",
+					"/ocpt memory prune [--apply] · export [md|json] [@file] · import @file.json",
 				].join("\n");
+			}
+			if (sub === "export") {
+				const fmtArg = restArgs.find((a) => a === "md" || a === "json") ?? "md";
+				const fileArg = restArgs.find((a) => a.startsWith("@"))?.slice(1);
+				const memories = await r.brain.list();
+				const payload =
+					fmtArg === "json"
+						? formatBrainJson(memories)
+						: formatBrainMarkdown(memories);
+				if (fileArg) {
+					await writeWorkspaceExport(
+						r,
+						id,
+						fileArg,
+						payload,
+						fmtArg === "json" ? [".json"] : [".md"],
+					);
+					return `Exported ${memories.filter((m) => m.status !== "rejected").length} Project Brain memories (${fmtArg}) to ${fileArg}.`;
+				}
+				return payload;
+			}
+			if (sub === "import") {
+				const fileArg = restArgs.find((a) => a.startsWith("@"))?.slice(1);
+				if (!fileArg) return "Usage: /ocpt memory import @<path/to/brain.json>";
+				const raw = await readWorkspaceImport(r, id, fileArg);
+				const entries = parseBrainImport(raw);
+				if (!entries.length)
+					return "No valid non-sensitive memories found in import bundle.";
+				let added = 0;
+				let merged = 0;
+				let disputed = 0;
+				for (const entry of entries) {
+					const saved = await r.brain.add(entry, {
+						workspaceDir: r.host.location.directory,
+					});
+					if (saved.disputed) disputed++;
+					else if (saved.merged) merged++;
+					else added++;
+				}
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return `Imported Project Brain from ${fileArg}: ${added} added, ${merged} updated/deduped${disputed ? `, ${disputed} marked disputed` : ""}.`;
+			}
+			if (sub === "add") {
+				if (!restText)
+					return "Usage: /ocpt memory add <category> <title> :: <content>  (or JSON object)";
+				let entryInput: Parameters<typeof r.brain.add>[0];
+				if (restText.startsWith("{")) {
+					const raw = JSON.parse(restText) as Record<string, unknown>;
+					const now = new Date().toISOString();
+					entryInput = {
+						category: memoryCategory.parse(raw.category ?? "convention"),
+						title: String(raw.title ?? "").trim(),
+						content: String(raw.content ?? "").trim(),
+						tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+						files: Array.isArray(raw.files) ? raw.files.map(String) : [],
+						symbols: Array.isArray(raw.symbols) ? raw.symbols.map(String) : [],
+						status: "verified",
+						confidence:
+							typeof raw.confidence === "number" ? raw.confidence : 0.9,
+						evidence: [
+							{
+								type: "user",
+								reference: "Added explicitly via /ocpt memory add",
+								provenance: "user",
+								observedAt: now,
+							},
+						],
+					};
+				} else {
+					const [catRaw = "", ...bodyParts] = restArgs;
+					const cat = memoryCategory.parse(catRaw.toLowerCase());
+					const body = bodyParts.join(" ").trim();
+					const sepIdx = body.indexOf("::");
+					const title = (sepIdx >= 0 ? body.slice(0, sepIdx) : body).trim();
+					const content = (sepIdx >= 0 ? body.slice(sepIdx + 2) : body).trim();
+					if (!title || !content)
+						return "Usage: /ocpt memory add <category> <title> :: <content>";
+					entryInput = {
+						category: cat,
+						title,
+						content,
+						status: "verified",
+						confidence: 0.9,
+						evidence: [
+							{
+								type: "user",
+								reference: "Added explicitly via /ocpt memory add",
+								provenance: "user",
+								observedAt: new Date().toISOString(),
+							},
+						],
+					};
+				}
+				const saved = await r.brain.add(entryInput, {
+					workspaceDir: r.host.location.directory,
+				});
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return saved.disputed
+					? `Saved ${saved.memory.id} as disputed (contradicts existing memory). Review via /ocpt memory show ${saved.memory.id}.`
+					: `${saved.merged ? "Updated" : "Saved"} memory ${saved.memory.id} [${saved.memory.category} · ${saved.memory.status}]: ${line(saved.memory.title, 72)}`;
+			}
+			if (sub === "verify") {
+				const [targetId = "", ...noteParts] = restArgs;
+				if (!targetId) return "Usage: /ocpt memory verify <id> [note]";
+				const verified = await r.brain.verify(
+					targetId,
+					r.host.location.directory,
+					noteParts.join(" ").trim() || undefined,
+				);
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return `Verified memory ${verified.id} [${verified.category}]: ${line(verified.title, 72)}`;
+			}
+			if (sub === "resolve") {
+				const [keepId = "", dropId = "", ...reasonParts] = restArgs;
+				if (!keepId || !dropId)
+					return "Usage: /ocpt memory resolve <keepId> <dropId> [reason]";
+				const reason =
+					reasonParts.join(" ").trim() ||
+					"User resolved contradiction via /ocpt memory resolve";
+				const resolved = await r.brain.resolveDispute(keepId, dropId, {
+					type: "user",
+					reference: reason,
+					provenance: "user",
+					observedAt: new Date().toISOString(),
+				});
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return `Resolved dispute: kept ${resolved.winner.id} [${resolved.winner.status}], superseded ${resolved.superseded.id}.`;
 			}
 			if (sub === "search") {
 				if (!restText) return "Usage: /ocpt memory search <query>";
@@ -265,6 +443,24 @@ export async function command(r: Runtime, id: string, input: string) {
 			}
 			if (sub === "prune") {
 				await r.brain.checkStaleness(r.host.location.directory).catch(() => []);
+				if (restText === "--apply" || restText === "apply") {
+					const result = await r.brain.pruneApply();
+					s.memoryTaskKey = "";
+					s.brief = undefined;
+					if (!result.removed.length) {
+						return result.skippedDisputed
+							? `Nothing removed. ${result.skippedDisputed} disputed entr${result.skippedDisputed === 1 ? "y requires" : "ies require"} /ocpt memory resolve.`
+							: "No stale, rejected, duplicate, or low-value memories to remove.";
+					}
+					return [
+						`Pruned ${result.removed.length} memor${result.removed.length === 1 ? "y" : "ies"}: ${result.removed.join(", ")}`,
+						...(result.skippedDisputed
+							? [
+									`Skipped ${result.skippedDisputed} disputed entr${result.skippedDisputed === 1 ? "y" : "ies"} — resolve explicitly with /ocpt memory resolve.`,
+								]
+							: []),
+					].join("\n");
+				}
 				const candidates = await r.brain.pruneCandidates();
 				if (!candidates.length)
 					return "No stale, rejected, duplicate, or low-value memories found.";
@@ -275,10 +471,47 @@ export async function command(r: Runtime, id: string, input: string) {
 							`${c.id} [${c.category} · ${c.status}] ${line(c.title, 64)} — ${c.reason}`,
 					),
 					"",
-					"Use /ocpt memory forget <id> to remove an entry.",
+					"Use /ocpt memory forget <id>, /ocpt memory resolve <keep> <drop>, or /ocpt memory prune --apply.",
 				].join("\n");
 			}
-			return "Usage: /ocpt memory [search <query> | show <id> | forget <id> | prune]";
+			return "Usage: /ocpt memory [add | search | show | verify | resolve | forget | prune [--apply] | export [md|json] [@file] | import @file.json]";
+		}
+		case "resolve": {
+			if (!s.task || terminal(s.task))
+				return "Start or resume an active objective before resolving delegation conflicts.";
+			const [idA = "", idB = "", ...resolutionParts] = args;
+			const resolution = resolutionParts.join(" ").trim();
+			if (!idA || !idB || !resolution) {
+				const open = detectConflicts(s.task.delegations).filter(
+					(c) => !c.resolved,
+				);
+				if (!open.length) return "No unresolved specialist conflicts.";
+				return [
+					"Unresolved specialist conflicts:",
+					...open.map(
+						(c) =>
+							`${c.taskIds.join(" vs ")} [${c.severity}] ${c.roles.join(" / ")} — ${line(c.reason, 120)}`,
+					),
+					"",
+					"Usage: /ocpt resolve <idA> <idB> <resolution>",
+				].join("\n");
+			}
+			let resolvedCount = 0;
+			const updated = await r.change(id, (task) => {
+				resolvedCount = resolveDelegationConflict(
+					task.delegations,
+					[idA, idB],
+					resolution,
+				);
+				recordEvent(task, "conflict_resolved", resolution.slice(0, 140));
+			});
+			s.brief = undefined;
+			const remaining = detectConflicts(updated.delegations).filter(
+				(c) => !c.resolved,
+			).length;
+			return resolvedCount
+				? `Resolved specialist conflict (${idA}, ${idB}). Remaining unresolved: ${remaining}.`
+				: `No matching delegation tasks found for ${idA}, ${idB}.`;
 		}
 		case "capabilities": {
 			const memStats = await r.brain.stats().catch(() => null);
@@ -339,16 +572,27 @@ export async function command(r: Runtime, id: string, input: string) {
 	if (op === "start" || op === "capture") {
 		if (s.task && !terminal(s.task))
 			return "One open task per session. Use /ocpt status or /ocpt resume.";
+		const tpl = op === "start" ? parseTemplatePrefix(arg).template : undefined;
 		const t = await intake(r, id, arg, op === "capture");
+		if (tpl) {
+			for (const specName of tpl.specialists) {
+				await router.enable(specName, "intent").catch(() => {});
+			}
+		}
 		await router.infer(t.objective).catch(() => {
 			s.warning = "Specialist unavailable.";
 		});
 		t.activations = router.history.slice();
+		let terminalCount = 0;
 		await r.store.write((tasks) => {
 			if (current(tasks, id))
 				throw Error("One open task per session; stop current work");
 			tasks.push(t);
+			terminalCount = tasks.filter((x) => terminal(x)).length;
 		});
+		if (terminalCount > 60) {
+			await r.store.archiveTerminal(40).catch(() => {});
+		}
 		s.set(t);
 		s.suspended = false;
 	} else if (op === "resume") {
@@ -510,20 +754,23 @@ export async function command(r: Runtime, id: string, input: string) {
 			);
 		const i = Number(args[0]);
 		if (!Number.isInteger(i)) throw Error("Need criterion index");
-		return describe(
-			await r.change(id, (t) => {
-				if (
-					t.waiting &&
-					!t.recovery.scheduled &&
-					!t.recovery.pending.length &&
-					!t.recovery.uncertain
-				)
-					resume(t, id);
-				verify(t, i, args.slice(1).join(" "));
-				if (!terminal(t)) rest(t, "Remaining criteria need evidence");
-			}),
-			r.settings.maxCycles,
-		);
+		const updated = await r.change(id, (t) => {
+			if (
+				t.waiting &&
+				!t.recovery.scheduled &&
+				!t.recovery.pending.length &&
+				!t.recovery.uncertain
+			)
+				resume(t, id);
+			verify(t, i, args.slice(1).join(" "));
+			if (!terminal(t)) rest(t, "Remaining criteria need evidence");
+		});
+		if (updated.status === "COMPLETED") {
+			await consolidateExperience(updated, r.brain, {
+				workspaceDir: r.host.location.directory,
+			}).catch(() => {});
+		}
+		return describe(updated, r.settings.maxCycles);
 	} else if (op === "verify") {
 		if (s.task && budgetStop(s.task.usage, r.settings))
 			throw new IntakeError(

@@ -307,18 +307,42 @@ const actionOutput = z.strictObject({
 	title: z.string(),
 	text: z.string(),
 });
+const brainSearchInput = z.strictObject({
+	sessionID: z.string().min(1),
+	query: z.string().max(400).default(""),
+	category: z.string().max(40).optional(),
+	status: z.string().max(40).optional(),
+	limit: z.int().min(1).max(64).default(48),
+});
+const brainSearchOutput = z.strictObject({
+	total: z.number(),
+	results: z.array(memoryView),
+});
+const inspectTaskInput = z.strictObject({
+	sessionID: z.string().min(1),
+	taskId: z.string().min(1).max(128),
+});
+const inspectTaskOutput = z.strictObject({
+	found: z.boolean(),
+	report: z.string(),
+	title: z.string(),
+});
 export type Card = z.infer<typeof card>;
 export type Inspection = z.infer<typeof inspection>;
 export type MemoryView = z.infer<typeof memoryView>;
 export type HypothesisView = z.infer<typeof hypothesisView>;
 export type DecisionView = z.infer<typeof decisionView>;
 export type ActionResult = z.infer<typeof actionOutput>;
+export type BrainSearchResult = z.infer<typeof brainSearchOutput>;
+export type InspectTaskResult = z.infer<typeof inspectTaskOutput>;
 export const channel = Rpc.define({
 	id: "ocpt",
 	methods: {
 		sidebar: { input: session, output: card },
 		inspect: { input: session, output: inspection },
 		action: { input: actionInput, output: actionOutput },
+		brainSearch: { input: brainSearchInput, output: brainSearchOutput },
+		inspectTask: { input: inspectTaskInput, output: inspectTaskOutput },
 	},
 	events: {
 		changed: { schema: session },

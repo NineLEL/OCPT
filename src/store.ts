@@ -83,13 +83,14 @@ export function current(tasks: Task[], session: string) {
 }
 export class Store {
 	readonly path: string;
+	readonly archivePath: string;
 	constructor(
 		directory: string,
 		workspace = "",
 		root = join(homedir(), ".ocpt"),
 	) {
 		const path = resolve(directory);
-		this.path = join(
+		const dir = join(
 			root,
 			digest(
 				JSON.stringify([
@@ -97,8 +98,9 @@ export class Store {
 					workspace,
 				]),
 			),
-			"tasks.json",
 		);
+		this.path = join(dir, "tasks.json");
+		this.archivePath = join(dir, "tasks.archive.json");
 	}
 	async load() {
 		let corrupt = false;
@@ -167,6 +169,73 @@ export class Store {
 				await atomic(this.path, next, check);
 			}
 			return result;
+		} finally {
+			await release();
+		}
+	}
+	async loadArchive(): Promise<Task[]> {
+		try {
+			const raw = await readFile(this.archivePath, "utf8");
+			return decode(raw).tasks;
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw e;
+		}
+	}
+	async archiveTerminal(
+		keepRecent = 30,
+	): Promise<{ archived: number; remaining: number }> {
+		const directory = join(this.path, "..");
+		await mkdir(directory, { recursive: true, mode: 0o700 });
+		let compromised = false;
+		const release = await lockfile.lock(directory, {
+			stale: 15000,
+			retries: {
+				retries: 40,
+				minTimeout: 10,
+				maxTimeout: 150,
+				randomize: true,
+			},
+			onCompromised: () => {
+				compromised = true;
+			},
+		});
+		function check() {
+			if (compromised) throw Error("Lost OCPT workspace lock");
+		}
+		try {
+			const data = await this.load();
+			const open = data.tasks.filter((t) => !terminal(t));
+			const closed = data.tasks
+				.filter((t) => terminal(t))
+				.toSorted((a, b) => b.updated - a.updated);
+			const keep = closed.slice(0, keepRecent);
+			const toArchive = closed.slice(keepRecent);
+			if (!toArchive.length) {
+				return { archived: 0, remaining: data.tasks.length };
+			}
+			const existingArchive = await this.loadArchive().catch(
+				() => [] as Task[],
+			);
+			const seenIds = new Set(existingArchive.map((t) => t.id));
+			const mergedArchive: Data = {
+				version: 3,
+				tasks: [
+					...existingArchive,
+					...toArchive.filter((t) => !seenIds.has(t.id)),
+				],
+			};
+			const previous = encode(data);
+			const nextData: Data = { version: 3, tasks: [...open, ...keep] };
+			const next = encode(format.parse(nextData));
+			await atomic(
+				this.archivePath,
+				encode(format.parse(mergedArchive)),
+				check,
+			);
+			await atomic(`${this.path}.bak`, previous, check);
+			await atomic(this.path, next, check);
+			return { archived: toArchive.length, remaining: nextData.tasks.length };
 		} finally {
 			await release();
 		}

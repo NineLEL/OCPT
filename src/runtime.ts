@@ -51,6 +51,12 @@ import { Store, current } from "./store.js";
 import { inspectSource, specPage } from "./intake.js";
 import { budgetStop, cacheWarning, record, type UsageStep } from "./usage.js";
 
+/**
+ * Safe, sanitized error whose message never echoes untrusted input or secrets
+ * and can be surfaced directly to the model to prevent blind retries.
+ */
+export class SafeDispatchError extends Error {}
+
 // Only the outgoing message tail can vary. Never rewrite history, system or tools.
 export function tail(e: SessionContext, text: string) {
 	const last = e.messages.at(-1);
@@ -344,7 +350,8 @@ export class Runtime {
 		s.updateCapabilities(e.tools, indexed);
 		const guide = guidance(e.tools, indexed, s.router, t);
 		if (t) {
-			const memKey = `${t.id}:${t.objective}:${t.cognitive?.hypotheses.length ?? 0}:${t.discoveries.length}:${t.failures}`;
+			const doneCount = t.plan.filter((step) => step.done).length;
+			const memKey = `${t.id}:${t.objective}:${t.phase}:${t.cognitive?.phase ?? ""}:${t.cognitive?.hypotheses.length ?? 0}:${t.cognitive?.openQuestions.length ?? 0}:${doneCount}:${t.discoveries.length}:${t.blockers.length}:${t.failures}`;
 			if (s.memoryTaskKey !== memKey) {
 				s.memoryTaskKey = memKey;
 				const query =
@@ -371,10 +378,16 @@ export class Runtime {
 		if (s.model !== model || s.guide !== guide) s.brief = undefined;
 		s.guide = guide;
 		if (t) {
+			const staleCount = t.evidence.filter(
+				(ev) => ev.status === "stale",
+			).length;
 			const fp = digest(
 				JSON.stringify({
 					memories: s.relevantMemories.map((m) => `${m.id}:${m.status}`),
-					conflicts: detectConflicts(t.delegations).length,
+					conflicts: detectConflicts(t.delegations).filter((c) => !c.resolved)
+						.length,
+					stale: staleCount,
+					loops: s.metrics.loops,
 				}),
 			).slice(0, 16);
 			if (s.contextFingerprint && s.contextFingerprint !== fp) {
@@ -504,7 +517,7 @@ export class Runtime {
 		if (s.router.active.has("ReviewPilot"))
 			throw Error("ReviewPilot is read-only; disable it before making changes");
 		if (t && !terminal(t)) {
-			const impact = running(t) && highImpact(e.tool, e.input);
+			const impact = running(t) && highImpact(e.tool, e.input, this.settings);
 			await this.change(e.sessionID, (x) => {
 				if (running(t) !== running(x) || s.suspended)
 					throw Error("Task state changed before execution");
@@ -520,8 +533,9 @@ export class Runtime {
 				before(
 					x,
 					e.id,
-					checkCommand(e.tool, e.input),
+					checkCommand(e.tool, e.input, this.settings),
 					extractMutatedPaths(e.tool, e.input),
+					this.settings.verification.sharedConfigPatterns,
 				);
 			});
 			if (impact) {
@@ -627,9 +641,21 @@ export class Runtime {
 		if (x.action === "memory") {
 			const req = z
 				.strictObject({
-					op: z.enum(["search", "add", "get", "stale", "forget"]),
+					op: z.enum([
+						"search",
+						"add",
+						"get",
+						"stale",
+						"forget",
+						"resolve",
+						"verify",
+					]),
 					query: z.string().max(400).optional(),
 					id: z.string().max(64).optional(),
+					winnerId: z.string().max(64).optional(),
+					supersededId: z.string().max(64).optional(),
+					reason: z.string().max(400).optional(),
+					note: z.string().max(400).optional(),
 					limit: z.int().min(1).max(20).optional(),
 					entry: z.unknown().optional(),
 				})
@@ -648,9 +674,9 @@ export class Runtime {
 				};
 			}
 			if (req.op === "get") {
-				if (!req.id) throw Error("Memory id required");
+				if (!req.id) throw new SafeDispatchError("Memory id is required.");
 				const found = await this.brain.get(req.id);
-				if (!found) throw Error("Memory not found");
+				if (!found) throw new SafeDispatchError("Memory entry not found.");
 				return found;
 			}
 			if (req.op === "add") {
@@ -665,15 +691,48 @@ export class Runtime {
 				const staleIds = await this.brain.checkStaleness(
 					this.host.location.directory,
 				);
+				s.memoryTaskKey = "";
 				return { staleIds };
 			}
-			if (!req.id) throw Error("Memory id required");
+			if (req.op === "resolve") {
+				if (!req.winnerId || !req.supersededId) {
+					throw new SafeDispatchError(
+						"winnerId and supersededId are required to resolve a memory dispute.",
+					);
+				}
+				const resolved = await this.brain.resolveDispute(
+					req.winnerId,
+					req.supersededId,
+					{
+						type: "tool",
+						reference: req.reason?.trim() || "Resolved via ocpt memory tool",
+						provenance: "tool",
+						observedAt: new Date().toISOString(),
+					},
+				);
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return resolved;
+			}
+			if (req.op === "verify") {
+				if (!req.id) throw new SafeDispatchError("Memory id is required.");
+				const verified = await this.brain.verify(
+					req.id,
+					this.host.location.directory,
+					req.note,
+				);
+				s.memoryTaskKey = "";
+				s.brief = undefined;
+				return verified;
+			}
+			if (!req.id) throw new SafeDispatchError("Memory id is required.");
 			const removed = await this.brain.forget(req.id);
 			s.memoryTaskKey = "";
 			return { removed };
 		}
 		if (x.action === "delegate") {
-			if (!s.task || !running(s.task)) throw Error("No running task");
+			if (!s.task || !running(s.task))
+				throw new SafeDispatchError("No active running task for delegation.");
 			const req = z
 				.strictObject({
 					op: z.enum([
@@ -776,7 +835,9 @@ export class Runtime {
 				data?.criterion !== undefined &&
 				(await inspectSource(this, id, s.task))
 			)
-				throw Error("Source changed; review and amend before verifying.");
+				throw new SafeDispatchError(
+					"Source file changed; review and /ocpt amend before verifying.",
+				);
 			const t = await this.change(id, (task) =>
 				update(task, data, this.settings.thinking.maxHypotheses),
 			);
@@ -797,7 +858,10 @@ export class Runtime {
 		const mod = [...s.router.active].find(
 			([name]) => name === x.capability,
 		)?.[1];
-		if (!mod) throw Error("Enable the specialist first");
+		if (!mod)
+			throw new SafeDispatchError(
+				"Enable the requested specialist first before calling analyze.",
+			);
 		return mod.analyze(data, s.metrics, s.task);
 	}
 }

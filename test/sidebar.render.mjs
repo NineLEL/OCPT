@@ -190,6 +190,8 @@ async function mountAll(t, f, extra = {}) {
 				sidebar: (args) => f.rpc.sidebar(args),
 				inspect: (args) => f.rpc.inspect(args),
 				action: (args) => f.rpc.action(args),
+				brainSearch: (args) => f.rpc.brainSearch(args),
+				inspectTask: (args) => f.rpc.inspectTask(args),
 				events: {
 					on: (name, handler) => {
 						listeners.set(name, handler);
@@ -642,4 +644,115 @@ test("Scenario H: Mission Control Overview, Brain detail popup with confirmed fo
 	await new Promise((r) => setTimeout(r, 60));
 	assert.equal(confirms.length, 2);
 	assert.equal(await f.r.brain.get(mem.memory.id), undefined);
+});
+
+test("Mission Control v2: Export, Attest button, Brain status filters, dispute resolution popup, and ? shortcuts", async (t) => {
+	const f = await fixture(t);
+	await f.cmd(
+		'start {"objective":"Upgrade checkout ledger","criteria":["Ledger balances match"]}',
+	);
+	const m1 = await f.r.brain.add({
+		category: "decision",
+		title: "Use integer cents for ledger",
+		content: "Always store monetary amounts in integer cents",
+		evidence: [
+			{
+				type: "user",
+				reference: "ADR-10",
+				provenance: "user",
+				observedAt: new Date().toISOString(),
+			},
+		],
+		status: "verified",
+	});
+	await f.r.brain.add({
+		category: "decision",
+		title: "Avoid integer cents for ledger",
+		content: "Never store monetary amounts in integer cents",
+		evidence: [
+			{
+				type: "user",
+				reference: "ADR-11",
+				provenance: "user",
+				observedAt: new Date().toISOString(),
+			},
+		],
+		status: "verified",
+	});
+
+	const inspectLoaded = Promise.withResolvers();
+	const rawInspect = f.rpc.inspect;
+	f.rpc.inspect = (args) =>
+		rawInspect(args).then((res) => {
+			inspectLoaded.resolve(res);
+			return res;
+		});
+
+	const env = await mountAll(t, f);
+	env.ctx.ui.panel.open("ocpt");
+	const commands = env.keymapLayers[0]().commands;
+	const helpKey = commands.find((c) => c.id === "ocpt.panel.help");
+	assert.equal(helpKey?.bind, "?");
+	assert.equal(helpKey?.enabled(), true);
+
+	const view = await testRender(
+		() =>
+			env.slots.get("session.panel").render({
+				name: "ocpt",
+				sessionID: "s",
+				width: 78,
+				presentation: "panel",
+				focused: true,
+				focus: () => {},
+				close: () => env.ctx.ui.panel.close(),
+				toggleFullscreen: () => {},
+			}),
+		{ width: 78, height: 24 },
+	);
+	t.after(() => view.renderer.destroy());
+
+	await inspectLoaded.promise;
+	// Plan tab shows [Attest…] on unverified criterion
+	const planFrame = await view.waitForFrame((text) =>
+		text.includes("[Attest…]"),
+	);
+	assert.ok(planFrame.includes("Ledger balances match"), planFrame);
+	assert.ok(planFrame.includes("[?]"), planFrame);
+
+	// Overview tab shows [Export]
+	commands.find((c) => c.id === "ocpt.panel.tab.overview").run();
+	const ovFrame = await view.waitForFrame((text) => text.includes("[Export]"));
+	assert.ok(ovFrame.includes("Upgrade checkout ledger"), ovFrame);
+
+	// Brain tab shows [+ Add], status filters, and disputed memory -> popup offers [Keep This (Resolve)]
+	commands.find((c) => c.id === "ocpt.panel.tab.brain").run();
+	const brainFrame = await view.waitForFrame(
+		(text) =>
+			text.includes("[+ Add]") &&
+			text.includes("disputed") &&
+			text.includes("Use integer cents for ledger"),
+	);
+	const row = brainFrame
+		.split("\n")
+		.findIndex((l) => l.includes("Use integer cents for ledger"));
+	assert.ok(row >= 0, brainFrame);
+	await view.mockMouse.click(4, row);
+	const popupView = await testRender(env.getDialog(), {
+		width: 70,
+		height: 20,
+	});
+	t.after(() => popupView.renderer.destroy());
+	await popupView.renderOnce();
+	const popupFrame = popupView.captureCharFrame();
+	assert.ok(popupFrame.includes("[Keep This (Resolve)]"), popupFrame);
+	assert.ok(popupFrame.includes(m1.memory.id), popupFrame);
+
+	// ? shortcut opens shortcuts reference modal
+	helpKey.run();
+	const helpView = await testRender(env.getDialog(), { width: 70, height: 20 });
+	t.after(() => helpView.renderer.destroy());
+	await helpView.renderOnce();
+	assert.ok(
+		helpView.captureCharFrame().includes("Shortcuts & Quick Reference"),
+	);
 });

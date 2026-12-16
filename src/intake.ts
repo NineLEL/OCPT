@@ -13,6 +13,11 @@ import {
 	invalidate,
 	terminal,
 } from "./state.js";
+import {
+	parseTemplatePrefix,
+	TEMPLATE_NAMES,
+	type TaskTemplate,
+} from "./templates.js";
 
 export class IntakeError extends Error {}
 type Spec = NonNullable<Task["spec"]>;
@@ -166,12 +171,47 @@ async function issueText(r: Runtime, id: string, ref: string) {
 	return `# ${issue.title}\n\n${issue.body ?? ""}`;
 }
 
+function applyTemplate(t: Task, template: TaskTemplate) {
+	for (const c of template.constraints) {
+		if (!t.constraints.includes(c)) t.constraints.push(c);
+	}
+	if (
+		t.criteria.length === 1 &&
+		(t.criteria[0] === t.objective ||
+			t.criteria[0] === "Satisfy the complete saved specification")
+	) {
+		t.criteria = template.criteria(t.objective);
+	}
+	if (!t.plan.length) {
+		update(t, { plan: template.milestones(t.objective) });
+	}
+}
+
 export async function intake(
 	r: Runtime,
 	id: string,
-	arg: string,
+	rawArg: string,
 	capture = false,
 ) {
+	let arg = rawArg;
+	let template: TaskTemplate | undefined;
+	if (!capture) {
+		const parsedTpl = parseTemplatePrefix(rawArg);
+		if (parsedTpl.invalidName) {
+			throw new IntakeError(
+				`Unknown template "${parsedTpl.invalidName}". Use one of: ${TEMPLATE_NAMES.join(", ")}.`,
+			);
+		}
+		if (parsedTpl.template) {
+			if (!parsedTpl.remainder) {
+				throw new IntakeError(
+					`Provide an objective after --template ${parsedTpl.template.name}.`,
+				);
+			}
+			template = parsedTpl.template;
+			arg = parsedTpl.remainder;
+		}
+	}
 	let kind: Spec["kind"] = "inline",
 		source: string | undefined,
 		raw = arg;
@@ -199,8 +239,11 @@ export async function intake(
 		raw = await fileText(r, id, source);
 	} else if (arg.startsWith("{")) {
 		const value = JSON.parse(arg);
-		if (typeof value?.objective !== "string" || value.objective.length <= 600)
-			return create(id, value, r.settings);
+		if (typeof value?.objective !== "string" || value.objective.length <= 600) {
+			const created = create(id, value, r.settings);
+			if (template) applyTemplate(created, template);
+			return created;
+		}
 		raw = value.objective;
 	}
 	const text = checked(raw);
@@ -209,8 +252,11 @@ export async function intake(
 		kind === "inline" &&
 		text.length <= 600 &&
 		!Object.values(parsed).some((items) => items.length)
-	)
-		return create(id, { objective: text }, r.settings);
+	) {
+		const created = create(id, { objective: text }, r.settings);
+		if (template) applyTemplate(created, template);
+		return created;
+	}
 	const pages = sections(text);
 	const title =
 		text
@@ -283,6 +329,7 @@ export async function intake(
 			],
 		});
 	}
+	if (template) applyTemplate(t, template);
 	return t;
 }
 
