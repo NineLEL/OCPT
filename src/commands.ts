@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { nameOf } from "./capabilities/registry.js";
-import { capability, mode } from "./config.js";
+import { createCognitiveState, hypothesisSummary } from "./cognitive.js";
+import { capability, mode, thinkingMode } from "./config.js";
+import { roleContracts } from "./delegation.js";
 import { type Runtime, wakeText } from "./runtime.js";
 import {
 	beginVerification,
@@ -125,7 +127,170 @@ export async function command(r: Runtime, id: string, input: string) {
 			const t = current(tasks, id) ?? tasks.findLast((t) => t.session === id);
 			return `${t ? describe(t, r.settings.maxCycles) : "No task yet. Use /ocpt start <objective>."}\n\n${active()}\n${r.idleSupported ? "Automatic continuation available" : "Manual continuation only"}`;
 		}
-		case "capabilities":
+		case "think": {
+			const t =
+				s.task ??
+				(await r.store.load()).tasks.findLast((task) => task.session === id);
+			if (arg) {
+				const selected = thinkingMode.parse(arg);
+				if (!s.task || terminal(s.task))
+					return "Start a task first or set thinking.mode in plugin options.";
+				await r.change(id, (task) => {
+					if (!task.cognitive) {
+						task.cognitive = createCognitiveState(
+							{
+								objective: task.objective,
+								description: task.description,
+								criteria: task.criteria,
+								constraints: task.constraints,
+								exclusions: task.exclusions,
+								specSections: task.spec?.sections.length,
+								failures: task.failures,
+								stalls: task.stalls,
+								strategyChanges: task.strategy.changes,
+								priority: task.priority,
+							},
+							r.settings,
+						);
+					}
+					task.cognitive.thinkingMode = selected;
+					task.cognitive.lastUpdated = new Date().toISOString();
+					savePoint(task, `Thinking mode: ${selected}`);
+				});
+				return `Thinking mode: ${selected}`;
+			}
+			if (!t) return "No task yet. Use /ocpt start <objective>.";
+			const cog = t.cognitive;
+			if (!cog) {
+				return [
+					`Thinking mode: ${r.settings.thinking.mode} (working memory not active for this task)`,
+					`Mode: ${t.mode}`,
+					"Use /ocpt think on|auto|off to change thinking mode.",
+				].join("\n");
+			}
+			const hCounts = hypothesisSummary(cog);
+			const deeper =
+				cog.complexity.level === "complex" ||
+				cog.complexity.level === "critical" ||
+				hCounts.unresolved > 1 ||
+				cog.openQuestions.length > 0;
+			return [
+				`Thinking: ${cog.thinkingMode} · Mode: ${t.mode}`,
+				`Phase: ${cog.phase} · Complexity: ${cog.complexity.level}`,
+				`Reason: ${line(cog.complexity.reason)}`,
+				`Hypotheses: ${hCounts.total} (${hCounts.confirmed} confirmed, ${hCounts.unresolved} unresolved, ${hCounts.rejected} rejected)`,
+				...cog.hypotheses.map(
+					(h) =>
+						`  ${h.id} [${h.status} · ${Math.round(h.confidence * 100)}%] ${line(h.claim, 120)}`,
+				),
+				...(cog.openQuestions.length
+					? [
+							"Uncertainties:",
+							...cog.openQuestions.slice(-4).map((q) => `  ? ${line(q, 120)}`),
+						]
+					: []),
+				`Next action: ${line(cog.nextAction, 140)}`,
+				`Deeper investigation warranted: ${deeper ? "yes" : "no"}`,
+			].join("\n");
+		}
+		case "memory": {
+			const [sub = "", ...restArgs] = args;
+			const restText = restArgs.join(" ").trim();
+			if (!sub) {
+				const st = await r.brain.stats();
+				if (!st.total)
+					return "Project Brain is empty. Verified decisions and findings will be saved as tasks complete.";
+				const cats = Object.entries(st.byCategory)
+					.map(([k, v]) => `${k}:${v}`)
+					.join(" · ");
+				const statuses = Object.entries(st.byStatus)
+					.map(([k, v]) => `${k}:${v}`)
+					.join(" · ");
+				return [
+					`Project Brain · ${st.total}/${st.limit} entries`,
+					`Status: ${statuses}`,
+					`Categories: ${cats}`,
+					"",
+					"Recent memories",
+					...st.recent.map(
+						(m) => `${m.id} [${m.category} · ${m.status}] ${line(m.title, 72)}`,
+					),
+					"",
+					"/ocpt memory search <query> · show <id> · forget <id> · prune",
+				].join("\n");
+			}
+			if (sub === "search") {
+				if (!restText) return "Usage: /ocpt memory search <query>";
+				const hits = await r.brain.search(restText, {
+					limit: 8,
+					includeStale: true,
+				});
+				if (!hits.length)
+					return `No memories matching "${line(restText, 60)}".`;
+				return hits
+					.map(
+						(h) =>
+							`${h.memory.id} [${h.memory.category} · ${h.memory.status}${h.memory.status === "stale" ? " !" : ""}] ${line(h.memory.title, 72)}\n  ${line(h.memory.content, 120)}`,
+					)
+					.join("\n\n");
+			}
+			if (sub === "show") {
+				if (!restText) return "Usage: /ocpt memory show <id>";
+				const m = await r.brain.get(restText);
+				if (!m) return `Memory not found: ${restText}`;
+				return [
+					`${m.id} · ${m.category} · ${m.status} · confidence ${Math.round(m.confidence * 100)}%`,
+					line(m.title),
+					line(m.content),
+					...(m.tags.length ? [`Tags: ${m.tags.join(", ")}`] : []),
+					...(m.evidence.length
+						? [
+								"Evidence:",
+								...m.evidence.map(
+									(e) =>
+										`  [${e.type}] ${line(e.reference, 120)} (${e.observedAt})`,
+								),
+							]
+						: ["Evidence: none"]),
+					`Updated: ${m.updatedAt} · Accesses: ${m.accessCount}`,
+				].join("\n");
+			}
+			if (sub === "forget") {
+				if (!restText) return "Usage: /ocpt memory forget <id>";
+				const removed = await r.brain.forget(restText);
+				s.memoryTaskKey = "";
+				return removed
+					? `Removed memory ${restText}.`
+					: `Memory not found: ${restText}`;
+			}
+			if (sub === "prune") {
+				await r.brain.checkStaleness(r.host.location.directory).catch(() => []);
+				const candidates = await r.brain.pruneCandidates();
+				if (!candidates.length)
+					return "No stale, rejected, duplicate, or low-value memories found.";
+				return [
+					`Cleanup candidates (${candidates.length}) — nothing deleted automatically:`,
+					...candidates.map(
+						(c) =>
+							`${c.id} [${c.category} · ${c.status}] ${line(c.title, 64)} — ${c.reason}`,
+					),
+					"",
+					"Use /ocpt memory forget <id> to remove an entry.",
+				].join("\n");
+			}
+			return "Usage: /ocpt memory [search <query> | show <id> | forget <id> | prune]";
+		}
+		case "capabilities": {
+			const memStats = await r.brain.stats().catch(() => null);
+			const caps = s.capabilities;
+			const integrations = caps
+				? [
+						`CodeGraph: ${caps.codegraph ? "available" : "unavailable"}`,
+						`AFT: ${caps.aft.search || caps.aft.inspect || caps.aft.safety ? "available" : "unavailable"}`,
+						`Magic Context: ${caps.magicContext.search || caps.magicContext.memory ? "available" : "unavailable"}`,
+						`Native Delegation: ${caps.nativeDelegation ?? "unavailable (single-agent fallback)"}`,
+					]
+				: ["Context integrations: detected on next model turn"];
 			return [
 				`Auto routing ${router.auto ? "on" : "off"}`,
 				"",
@@ -135,6 +300,12 @@ export async function command(r: Runtime, id: string, input: string) {
 				),
 				"",
 				"/ocpt enable <name> · /ocpt disable <name>",
+				"",
+				`Cognitive engine: ${r.settings.thinking.mode} (default ${r.settings.thinking.defaultDepth}, maxHypotheses ${r.settings.thinking.maxHypotheses}, selfCritique ${r.settings.thinking.selfCritique ? "on" : "off"})`,
+				`Project Brain: ${memStats ? `${memStats.total}/${memStats.limit} memories` : "unavailable"}`,
+				...integrations,
+				`Delegation: ${r.settings.delegation.enabled ? `${r.settings.delegation.mode} (max ${r.settings.delegation.maxConcurrentWorkers} concurrent, ${r.settings.delegation.maxWorkersPerObjective}/task)` : "disabled"}`,
+				`Specialist roles: ${Object.keys(roleContracts).join(", ")}`,
 				...(router.history.length
 					? [
 							"",
@@ -146,6 +317,7 @@ export async function command(r: Runtime, id: string, input: string) {
 						]
 					: []),
 			].join("\n");
+		}
 		case "auto":
 			if (!arg) return active();
 			router.auto = z.enum(["on", "off"]).parse(arg) === "on";

@@ -1,6 +1,6 @@
-# OCPT Universal 0.3.0
+# OCPT 2.0 (ocpt-universal)
 
-**OpenCode Persistent Thinking** is a server plugin for OpenCode V2 with a small terminal UI companion. It keeps a coding objective, milestones and verification evidence across turns and sessions. Work runs through the current OpenCode session, using its selected model, tools and permission rules. There is no model client, judge, provider configuration or extra API key in OCPT.
+**OpenCode Persistent Thinking** is a provider-neutral persistent cognitive layer and server plugin for OpenCode V2 with a lightweight terminal UI companion. It keeps coding objectives, adaptive ThinkCycle working memory (hypotheses, structured decisions, self-critique), workspace-level Project Brain knowledge, dynamic specialist delegation, and verification evidence across turns and sessions. Work runs through the current OpenCode session, using its selected model, tools and permission rules. There is no model client, judge, provider configuration or extra API key in OCPT.
 
 ## Install on Windows
 
@@ -85,12 +85,24 @@ OCPT starts a normal host turn and offers the agent a single `ocpt` tool. The ag
 | `/ocpt verify` | Ask the agent to check outstanding criteria on an active task with finished steps |
 | `/ocpt attest 0 <observation>` | User-supplied evidence for a zero-based criterion, including a manual check while waiting |
 | `/ocpt mode balanced` | Set the current task's mode: `deep`, `balanced`, `maximum` |
-| `/ocpt capabilities` | List modules, session overrides and recent activation reasons |
+| `/ocpt think [auto\|on\|off]` | Inspect cognitive phase, complexity, hypotheses and next action, or toggle thinking mode for the current task |
+| `/ocpt memory [search\|show\|forget\|prune]` | Inspect, search, review evidence, forget, or identify stale/duplicate Project Brain entries |
+| `/ocpt capabilities` | List specialists, cognitive engine settings, Project Brain stats, detected context integrations, delegation roles and budgets |
 | `/ocpt enable TestMind` / `/ocpt disable TestMind` | Pin or suppress a specialist in this session |
 | `/ocpt auto [on\|off]` | Show or set intent routing, separate from task continuation |
 | `/ocpt schedule <ISO timestamp>` | Maximum mode only: request a one-shot host automation, e.g. an ISO date with `Z` more than five seconds ahead. Experimental. |
 
 The defaults are six extra turns and two consecutive stalls in deep mode, three and one in balanced, ten and three in maximum. All default to two accumulated tool failures until a successful recognized check. Optional limits in [example.jsonc](example.jsonc) override the defaults. [config.schema.json](config.schema.json) describes the **options** object only.
+
+## OCPT 2.0 Cognitive Architecture
+
+OCPT 2.0 organizes its persistent intelligence into six cooperating on-demand TypeScript subsystems (never a background agent swarm):
+
+- **Cognitive Core & ThinkCycle** (`src/cognitive.ts`): Deterministic, zero-model-call complexity classification (`trivial` to `critical`), adaptive ThinkCycle stages (`understanding → investigating → hypothesizing → deciding → executing → challenging → verifying → consolidating`), bounded hypothesis tracking, structured decisions, and self-critique checklists. Trivial tasks skip unnecessary stages automatically.
+- **Project Brain** (`src/brain.ts`): Workspace-isolated long-term knowledge store (`~/.ocpt/<workspaceHash>/project-memory.json`) with 9 categories, evidence references, local bounded lexical/tag/file/symbol retrieval (no external embeddings or vector DB), deduplication, file-mtime staleness detection, and experience consolidation on task completion. Speculative claims without evidence are never promoted to `verified`.
+- **Intelligent Context Engine** (`src/context.ts`, `src/integrations.ts`): Builds compact, selective Context Packets combining cognitive state, relevant Project Brain facts, detected integrations (CodeGraph, AFT, Magic Context, Plannotator), and diagnostics, with fingerprinting to avoid repeated unchanged context injection.
+- **Dynamic Specialist Delegation** (`src/delegation.ts`): Unified specialist roles (`Explorer`, `Architect`, `Implementer`, `Reviewer`, `Tester`, `Optimizer`, `Security`) mapped to existing OCPT specialists, with explicit write-scope enforcement, concurrency/retry budgets, evidence requirements, conflict detection, interruption reconciliation, and native OpenCode `subagent`/`task` tool delegation (with graceful single-agent fallback when unavailable).
+- **Self-Evaluation & Adaptation** (`src/diagnostics.ts`): Detects repeated searches/reads, loops, failures, rejected hypotheses, delegation conflicts, and verification gaps, recommending concrete strategy shifts.
 
 ## Intelligent persistence
 

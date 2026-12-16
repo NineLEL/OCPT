@@ -49,7 +49,8 @@ function decode(raw: string): Data {
 		value.version = 2;
 	} else if (value?.checksum !== digest(JSON.stringify(value.tasks)))
 		throw Error("Checksum mismatch");
-	// v3 adds optional spec, planning metadata and observed usage. Parse defaults after validating the old checksum.
+	// v3 adds optional spec, planning metadata, observed usage, cognitive state, and delegation records.
+	// Parse defaults after validating the old checksum.
 	return format.parse({
 		version: value.version === 2 ? 3 : value.version,
 		tasks: value.tasks,

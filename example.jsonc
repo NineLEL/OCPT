@@ -18,7 +18,26 @@
         // "maxCostUSD": 3,
         // "githubRepository": "owner/repo",
         "cacheWarningPercent": 50,
-        "budgetMinutes": 45
+        "budgetMinutes": 45,
+        // OCPT 2.0 cognitive thinking controls:
+        "thinking": {
+          "mode": "auto",
+          "defaultDepth": "balanced",
+          "maxHypotheses": 5,
+          "selfCritique": true,
+          "persistWorkingMemory": true
+        },
+        // OCPT 2.0 dynamic specialist delegation budgets:
+        "delegation": {
+          "enabled": true,
+          "mode": "auto",
+          "maxConcurrentWorkers": 3,
+          "maxWorkersPerObjective": 5,
+          "maxRetriesPerWorker": 1,
+          "allowParallelInvestigations": true,
+          "allowParallelImplementations": false,
+          "requireEvidence": true
+        }
       }
     }
   ]

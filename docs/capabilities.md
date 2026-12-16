@@ -21,7 +21,23 @@ Each module supplies an analysis function and short instructions. The selected m
 | Audit dependencies | **SupplyGuard** summarizes local manifest/lockfile observations: direct usage, parent chains, deprecation, age, license, changed resolution and simple numeric version comparisons where supplied. No remote audit, vulnerability discovery, registry lookup, removal or upgrade. |
 | Investigate inefficient agent behavior | **AgentScope Pro** (activation name `AgentScope`) reports calls, repeated reads/searches, tool durations, loops, tool errors, phase wall time, cycles and verified criteria. Session metrics reset on reload. `/ocpt usage` shows durable objective input/output, reported cost, rolling cache reuse and configured continuation budgets. `/ocpt cache` shows separate session totals. Missing costs are not estimated. |
 
-For an active task, `ocpt` also accepts `{"action":"status"}` and `{"action":"update","data":"{\"done\":0}"}`. Task facts and milestone updates are validated independently of analysis inputs. Use small slices; dispatcher input is limited to 160,000 characters and output to 24,000. Specialist results are not saved into task state automatically.
+For an active task, `ocpt` also accepts `{"action":"status"}`, `{"action":"update","data":"{\"done\":0,\"cognitive\":{...}}"}`, `{"action":"memory","data":"{\"op\":\"search\",\"query\":\"...\"}"}`, and `{"action":"delegate","data":"{\"op\":\"plan\",\"assignment\":{...}}"}`. Task facts, cognitive state, memory records, and delegation payloads are validated independently of analysis inputs. Use small slices; dispatcher input is limited to 160,000 characters and output to 24,000.
+
+## Dynamic specialist roles (OCPT 2.0)
+
+Existing specialist modules are unified with OCPT 2.0's delegation roles so there is no competing specialist architecture:
+
+| Role | Access | Existing module | Purpose |
+| --- | --- | --- | --- |
+| **Explorer** | Read-only | Core tools / CodeGraph | Code, symbol, dependency and history investigation |
+| **Architect** | Read-only | `ArchGuard` | Architecture, constraints, dependency impact and minimal designs |
+| **Implementer** | Explicit write scope | `DevFlow` | Scoped implementation without overlapping parallel writes |
+| **Reviewer** | Read-only | `ReviewPilot` | Assumption critique, edge cases and regression review |
+| **Tester** | Test execution | `TestMind` | Test selection, reproduction, verification and failure analysis |
+| **Optimizer** | Read-only | `AgentScope` | Bottlenecks, allocations, complexity and tool efficiency |
+| **Security** | Read-only | `SupplyGuard` | Input handling, permission boundaries, auth and dependency risks |
+
+Native delegation uses OpenCode's `subagent` or `task` tool when present in the active session's tool schema; otherwise OCPT degrades gracefully to parent-executed structured role guidance. Direct worker-to-worker messaging is not assumed; conflict reconciliation is parent-mediated.
 
 ## Integration contracts
 

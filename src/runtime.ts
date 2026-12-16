@@ -7,9 +7,25 @@ import type {
 } from "@opencode/plugin/promise/session";
 import type { ToolHooks } from "@opencode/plugin/promise/tool";
 import { z } from "zod";
+import { ProjectBrain, type ProjectMemory } from "./brain.js";
 import { Router } from "./capabilities/registry.js";
 import { options, type Options } from "./config.js";
-import { guidance, instructions, marker, snapshot } from "./integrations.js";
+import { buildContextPacket, type CapabilitySummary } from "./context.js";
+import {
+	buildNativeDelegationPrompt,
+	completeDelegation,
+	createDelegation,
+	detectConflicts,
+	retryDelegation,
+} from "./delegation.js";
+import { consolidateExperience, diagnose } from "./diagnostics.js";
+import {
+	capabilitySummary,
+	guidance,
+	instructions,
+	marker,
+	snapshot,
+} from "./integrations.js";
 import {
 	after,
 	before,
@@ -95,11 +111,26 @@ export class SessionState {
 	guide = "";
 	brief?: Brief;
 	suspended = false;
+	capabilities?: CapabilitySummary;
+	private toolKey = "";
+	relevantMemories: ProjectMemory[] = [];
+	memoryTaskKey = "";
+	contextFingerprint = "";
 	constructor(
 		settings: Options,
 		private readonly notify: () => void,
 	) {
 		this.router = new Router(settings);
+	}
+	updateCapabilities(
+		tools: SessionContext["tools"],
+		indexed: boolean,
+	): CapabilitySummary {
+		const key = `${indexed ? "1" : "0"}:${Object.keys(tools).sort().join(",")}`;
+		if (this.capabilities && this.toolKey === key) return this.capabilities;
+		this.toolKey = key;
+		this.capabilities = capabilitySummary(tools, indexed);
+		return this.capabilities;
 	}
 	set(t?: Task) {
 		if (
@@ -127,6 +158,7 @@ export class Runtime {
 	readonly sessions = new Map<string, SessionState>();
 	readonly settings: Options;
 	readonly store: Store;
+	readonly brain: ProjectBrain;
 	idleSupported = true;
 	closed = false;
 	changed: (id: string) => void = () => {};
@@ -137,6 +169,7 @@ export class Runtime {
 		this.settings = options.parse(host.options ?? {});
 		this.store =
 			store ?? new Store(host.location.directory, host.location.workspaceID);
+		this.brain = new ProjectBrain(this.store.path);
 	}
 	session(id: string) {
 		let s = this.sessions.get(id);
@@ -305,9 +338,35 @@ export class Runtime {
 		const indexed =
 			!!(e.tools.codegraph_codegraph_explore || e.tools.codegraph_explore) &&
 			existsSync(join(this.host.location.directory, ".codegraph"));
+		s.updateCapabilities(e.tools, indexed);
 		const guide = guidance(e.tools, indexed, s.router, t);
+		if (t) {
+			const memKey = `${t.id}:${t.objective}`;
+			if (s.memoryTaskKey !== memKey) {
+				s.memoryTaskKey = memKey;
+				const hits = await this.brain
+					.search(t.objective, { limit: 5, includeStale: true })
+					.catch(() => []);
+				s.relevantMemories = hits.map((h) => h.memory);
+			}
+		} else {
+			s.relevantMemories = [];
+			s.memoryTaskKey = "";
+		}
 		if (s.model !== model || s.guide !== guide) s.brief = undefined;
 		s.guide = guide;
+		if (t) {
+			const fp = digest(
+				JSON.stringify({
+					memories: s.relevantMemories.map((m) => `${m.id}:${m.status}`),
+					conflicts: detectConflicts(t.delegations).length,
+				}),
+			).slice(0, 16);
+			if (s.contextFingerprint && s.contextFingerprint !== fp) {
+				s.brief = undefined;
+			}
+			s.contextFingerprint = fp;
+		}
 		const reuse = s.brief && visible(e.messages, s.brief);
 		if (s.model !== model) {
 			s.model = model;
@@ -480,7 +539,7 @@ export class Runtime {
 		const s = await this.restore(id);
 		const x = z
 			.strictObject({
-				action: z.enum(["status", "update", "analyze"]),
+				action: z.enum(["status", "update", "analyze", "memory", "delegate"]),
 				capability: z.string().optional(),
 				data: z.string().max(160000).optional(),
 			})
@@ -494,19 +553,162 @@ export class Runtime {
 					.parse(JSON.parse(x.data));
 				return specPage(task, section);
 			}
-			const result =
-				task && running(task)
-					? {
-							...snapshot(task),
-							instructions: instructions(task),
-							guidance: s.guide || undefined,
-						}
-					: { status: task?.status ?? "No task", guidance: s.guide };
+			let result: Record<string, unknown>;
+			if (task && running(task)) {
+				const caps = s.capabilities ?? {
+					codegraph: false,
+					aft: {
+						search: false,
+						inspect: false,
+						safety: false,
+						background: false,
+					},
+					magicContext: {
+						search: false,
+						expand: false,
+						memory: false,
+						note: false,
+					},
+					plannotator: false,
+					nativeDelegation: null,
+				};
+				const diags = diagnose(task, s.metrics, this.settings, {
+					hasCodeGraph: caps.codegraph,
+					hasInspect: caps.aft.inspect,
+				});
+				const packet = buildContextPacket(
+					task,
+					this.settings,
+					s.relevantMemories,
+					caps,
+					diags,
+				);
+				result = {
+					...snapshot(task),
+					instructions: instructions(task),
+					guidance: s.guide || undefined,
+					contextPacket:
+						packet.cognitive ||
+						packet.projectMemory.length ||
+						packet.delegation ||
+						packet.diagnostics.length
+							? packet
+							: undefined,
+				};
+			} else {
+				result = { status: task?.status ?? "No task", guidance: s.guide };
+			}
 			const text = JSON.stringify(result);
 			s.brief = { call, hash: digest(text), length: text.length };
 			return result;
 		}
 		const data = JSON.parse(x.data ?? "{}");
+		if (x.action === "memory") {
+			const req = z
+				.strictObject({
+					op: z.enum(["search", "add", "get", "stale", "forget"]),
+					query: z.string().max(400).optional(),
+					id: z.string().max(64).optional(),
+					limit: z.int().min(1).max(20).optional(),
+					entry: z.unknown().optional(),
+				})
+				.parse(data);
+			if (req.op === "search") {
+				const hits = await this.brain.search(req.query ?? "", {
+					limit: req.limit ?? 6,
+					includeStale: true,
+				});
+				return {
+					results: hits.map((h) => ({
+						...h.memory,
+						score: Number(h.score.toFixed(2)),
+						reasons: h.reasons,
+					})),
+				};
+			}
+			if (req.op === "get") {
+				if (!req.id) throw Error("Memory id required");
+				const found = await this.brain.get(req.id);
+				if (!found) throw Error("Memory not found");
+				return found;
+			}
+			if (req.op === "add") {
+				const saved = await this.brain.add(
+					req.entry as Parameters<ProjectBrain["add"]>[0],
+				);
+				s.memoryTaskKey = "";
+				return saved;
+			}
+			if (req.op === "stale") {
+				const staleIds = await this.brain.checkStaleness(
+					this.host.location.directory,
+				);
+				return { staleIds };
+			}
+			if (!req.id) throw Error("Memory id required");
+			const removed = await this.brain.forget(req.id);
+			s.memoryTaskKey = "";
+			return { removed };
+		}
+		if (x.action === "delegate") {
+			if (!s.task || !running(s.task)) throw Error("No running task");
+			const req = z
+				.strictObject({
+					op: z.enum(["plan", "complete", "fail", "retry", "conflicts"]),
+					assignment: z.unknown().optional(),
+					result: z.unknown().optional(),
+					taskId: z.string().max(64).optional(),
+				})
+				.parse(data);
+			if (req.op === "conflicts") {
+				return { conflicts: detectConflicts(s.task.delegations) };
+			}
+			if (req.op === "plan") {
+				let created: ReturnType<typeof createDelegation> | undefined;
+				await this.change(id, (task) => {
+					created = createDelegation(
+						task.delegations,
+						req.assignment as Parameters<typeof createDelegation>[1],
+						this.settings.delegation,
+					);
+					task.delegations.push(created);
+				});
+				if (!created) throw Error("Failed to create delegation");
+				return {
+					delegation: created,
+					prompt: buildNativeDelegationPrompt(
+						created.task,
+						s.capabilities?.nativeDelegation ?? undefined,
+					),
+					nativeTool: s.capabilities?.nativeDelegation ?? null,
+				};
+			}
+			if (req.op === "complete" || req.op === "fail") {
+				let updated: ReturnType<typeof completeDelegation> | undefined;
+				await this.change(id, (task) => {
+					updated = completeDelegation(
+						task.delegations,
+						req.result,
+						this.settings.delegation,
+						req.op === "fail",
+					);
+				});
+				return {
+					delegation: updated,
+					conflicts: detectConflicts(s.task.delegations),
+				};
+			}
+			if (!req.taskId) throw Error("Delegation taskId required");
+			let retried: ReturnType<typeof retryDelegation> | undefined;
+			await this.change(id, (task) => {
+				retried = retryDelegation(
+					task.delegations,
+					req.taskId as string,
+					this.settings.delegation,
+				);
+			});
+			return { delegation: retried };
+		}
 		if (x.action === "update") {
 			await s.metering;
 			if (
@@ -516,7 +718,12 @@ export class Runtime {
 				(await inspectSource(this, id, s.task))
 			)
 				throw Error("Source changed; review and amend before verifying.");
-			const t = await this.change(id, (task) => update(task, data));
+			const t = await this.change(id, (task) =>
+				update(task, data, this.settings.thinking.maxHypotheses),
+			);
+			if (t.status === "COMPLETED") {
+				await consolidateExperience(t, this.brain).catch(() => {});
+			}
 			return {
 				status: t.status,
 				done: t.plan.flatMap((step, i) => (step.done ? [i] : [])),

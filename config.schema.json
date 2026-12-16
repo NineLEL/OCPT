@@ -86,6 +86,110 @@
     "githubRepository": {
       "type": "string",
       "pattern": "^[\\w-]+\\/[\\w.-]+$"
+    },
+    "thinking": {
+      "default": {
+        "mode": "auto",
+        "defaultDepth": "balanced",
+        "maxHypotheses": 5,
+        "selfCritique": true,
+        "persistWorkingMemory": true
+      },
+      "type": "object",
+      "properties": {
+        "mode": {
+          "default": "auto",
+          "type": "string",
+          "enum": [
+            "auto",
+            "on",
+            "off"
+          ]
+        },
+        "defaultDepth": {
+          "default": "balanced",
+          "type": "string",
+          "enum": [
+            "deep",
+            "balanced",
+            "maximum"
+          ]
+        },
+        "maxHypotheses": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        },
+        "selfCritique": {
+          "default": true,
+          "type": "boolean"
+        },
+        "persistWorkingMemory": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "delegation": {
+      "default": {
+        "enabled": true,
+        "mode": "auto",
+        "maxConcurrentWorkers": 3,
+        "maxWorkersPerObjective": 5,
+        "maxRetriesPerWorker": 1,
+        "allowParallelInvestigations": true,
+        "allowParallelImplementations": false,
+        "requireEvidence": true
+      },
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "auto",
+          "type": "string",
+          "enum": [
+            "auto",
+            "manual",
+            "off"
+          ]
+        },
+        "maxConcurrentWorkers": {
+          "default": 3,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8
+        },
+        "maxWorkersPerObjective": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "maxRetriesPerWorker": {
+          "default": 1,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "allowParallelInvestigations": {
+          "default": true,
+          "type": "boolean"
+        },
+        "allowParallelImplementations": {
+          "default": false,
+          "type": "boolean"
+        },
+        "requireEvidence": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false

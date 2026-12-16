@@ -116,6 +116,23 @@ export function sidebar(
 						{data.active.join(" · ")}
 					</text>
 				)}
+				{!compact &&
+					t &&
+					((t.hypotheses ?? 0) > 0 ||
+						(t.memories ?? 0) > 0 ||
+						(t.delegations ?? 0) > 0) && (
+						<text fg={palette.muted} truncate wrapMode="none">
+							{[
+								t.hypotheses
+									? `Hyp ${t.confirmedHypotheses ?? 0}/${t.hypotheses}`
+									: "",
+								t.memories ? `Mem ${t.memories}` : "",
+								t.delegations ? `Workers ${t.delegations}` : "",
+							]
+								.filter(Boolean)
+								.join(" · ")}
+						</text>
+					)}
 				{!compact && t && (t.sections > 0 || t.strategy > 0) && (
 					<text fg={palette.muted} truncate wrapMode="none">
 						{[

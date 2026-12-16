@@ -1,3 +1,4 @@
+import { hypothesisSummary } from "./cognitive.js";
 import { modes, type Options } from "./config.js";
 import type { Metrics } from "./observe.js";
 import { budgetLabel, cacheWarning, rolling, rate } from "./usage.js";
@@ -83,6 +84,13 @@ export function taskView(
 		limit: maxCycles ?? modes[t.mode].cycles,
 		focus: line(focus, 96),
 		hint: t.waiting ? line(t.waiting.condition.replace(/^User: /, ""), 80) : "",
+		complexity: t.cognitive?.complexity.level,
+		cognitivePhase: t.cognitive?.phase,
+		hypotheses: t.cognitive ? hypothesisSummary(t.cognitive).total : undefined,
+		confirmedHypotheses: t.cognitive
+			? hypothesisSummary(t.cognitive).confirmed
+			: undefined,
+		delegations: t.delegations.length || undefined,
 	};
 }
 export function sidebar(r: Runtime, id: string, task?: Task): Card {
@@ -96,6 +104,9 @@ export function sidebar(r: Runtime, id: string, task?: Task): Card {
 			task.usage.priced === task.usage.steps && task.usage.steps
 				? task.usage.cost
 				: undefined;
+		if (s?.relevantMemories.length) {
+			view.memories = s.relevantMemories.length;
+		}
 	}
 	if (view && task && !s?.task && !terminal(task) && !task.waiting) {
 		view.label = "Interrupted";
@@ -210,6 +221,10 @@ export const help = [
 	"Verify the result",
 	"  verify                     Check remaining criteria",
 	"  attest <index> <evidence>  Record a manual check",
+	"",
+	"Cognitive & memory",
+	"  think [auto|on|off]        Inspect or set thinking mode",
+	"  memory [search|show|forget|prune]  Workspace Project Brain",
 	"",
 	"Specialists",
 	"  capabilities · enable <name> · disable <name>",

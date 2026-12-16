@@ -68,6 +68,26 @@ try {
 		f.r.change("s", (x) => x.decisions.push(`Decision ${i}`)),
 	);
 	const reload = await sample(30, () => f.store.load());
+	const { classifyComplexity } = await import("../dist/cognitive.js");
+	const classify = await sample(50, () =>
+		classifyComplexity({
+			objective: "Refactor persistence subsystem across modules",
+			criteria: ["Migrations work", "Tests pass"],
+			constraints: ["Backward compatible"],
+			exclusions: [],
+		}),
+	);
+	const brainWrite = await sample(20, (i) =>
+		f.r.brain.add({
+			category: "architecture",
+			title: `Module fact ${i}`,
+			content: `Subsystem ${i} owns state validation and persistence`,
+			tags: [`mod${i}`, "persistence"],
+		}),
+	);
+	const brainSearch = await sample(30, () =>
+		f.r.brain.search("state validation persistence", { limit: 5 }),
+	);
 	const recovery = await sample(10, async () => {
 		const g = await fixture(test, {}, f.store);
 		await g.cmd("status");
@@ -96,6 +116,9 @@ try {
 					.reduce((n, m) => n + m.content[0].text.length, 0),
 				write,
 				reload,
+				classify,
+				brainWrite,
+				brainSearch,
 				recovery,
 			},
 			null,

@@ -55,7 +55,9 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 					usage: "AgentScope · usage",
 					spec: "Specification",
 					history: "Recent tasks",
-					capabilities: "Specialists",
+					capabilities: "Capabilities",
+					think: "Cognitive state",
+					memory: "Project Brain",
 					help: "Command guide",
 					"": "Command guide",
 				};
@@ -109,12 +111,15 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 		editor.add({
 			name: "ocpt",
 			description:
-				"OCPT only: status retrieves the active objective, receipts and specialist instructions. update or analyze takes data as a JSON string.",
+				"OCPT only: status retrieves the active objective, cognitive context, receipts and specialist instructions. update, analyze, memory or delegate takes data as a JSON string.",
 			options: { codemode: false },
 			input: {
 				type: "object",
 				properties: {
-					action: { type: "string", enum: ["status", "update", "analyze"] },
+					action: {
+						type: "string",
+						enum: ["status", "update", "analyze", "memory", "delegate"],
+					},
 					capability: { type: "string" },
 					data: { type: "string" },
 				},

@@ -1,21 +1,20 @@
-import { randomUUID, createHash } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import {
+	applyCognitiveUpdate,
+	cognitiveStateSchema,
+	cognitiveUpdateSchema,
+	createCognitiveState,
+} from "./cognitive.js";
 import { capability, mode, modes, type Options } from "./config.js";
+import {
+	delegationRecordSchema,
+	reconcileInterruptedDelegations,
+} from "./delegation.js";
+import { digest, fact, facts, sensitive } from "./safety.js";
 import { budgetStop, emptyUsage, usageSchema } from "./usage.js";
 
-export function digest(value: string) {
-	return createHash("sha256").update(value).digest("hex");
-}
-// Only accept short, intentional task facts. Reject suspicious input before truncation.
-const sensitive =
-	/(?:-----BEGIN |\bBearer\s+|(?:password|passwd|secret|api[ _-]?key|token|authorization|cookie|private[ _-]?key)["']?\s*(?:[:=]|is\s)|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]{8,}|:\/\/[^/\s]+@|[?&][\w-]+=|[\w+/=-]{36,})/i;
-export const fact = z
-	.string()
-	.trim()
-	.min(1)
-	.max(600)
-	.refine((s) => !sensitive.test(s), "Remove credentials or opaque data");
-const facts = z.array(fact).max(32);
+export { digest, fact };
 export const specText = z
 	.string()
 	.trim()
@@ -130,6 +129,8 @@ export const schema = z.strictObject({
 	observed: n,
 	since: n,
 	waiting: z.strictObject({ reason: fact, condition: fact }).nullable(),
+	cognitive: cognitiveStateSchema.optional(),
+	delegations: z.array(delegationRecordSchema).max(20).default([]),
 	recovery: z.strictObject({
 		count: n,
 		uncertain: z.boolean(),
@@ -163,15 +164,32 @@ export function create(
 		now = Date.now();
 	if (JSON.stringify(x).length > 4600)
 		throw Error("Condense scope to 4600 characters");
+	const criteria = x.criteria ?? [x.objective];
+	const constraints = x.constraints ?? [];
+	const exclusions = x.exclusions ?? [];
+	const priority = x.priority ?? "normal";
+	const cognitive = settings.thinking.persistWorkingMemory
+		? createCognitiveState(
+				{
+					objective: x.objective,
+					description: x.description,
+					criteria,
+					constraints,
+					exclusions,
+					priority,
+				},
+				settings,
+			)
+		: undefined;
 	const task = schema.parse({
 		id: randomUUID(),
 		session,
 		objective: x.objective,
 		description: x.description ?? x.objective,
-		constraints: x.constraints ?? [],
-		exclusions: x.exclusions ?? [],
-		criteria: x.criteria ?? [x.objective],
-		priority: x.priority ?? "normal",
+		constraints,
+		exclusions,
+		criteria,
+		priority,
 		status: "CREATED",
 		phase: "plan",
 		mode: settings.mode,
@@ -195,6 +213,8 @@ export function create(
 		observed: 0,
 		since: now,
 		waiting: null,
+		cognitive,
+		delegations: [],
 		recovery: {
 			count: 0,
 			uncertain: false,
@@ -285,6 +305,7 @@ export function rest(
 	if (terminal(t)) return;
 	const status = blocked ? "BLOCKED" : "WAITING";
 	if (t.status !== status) transition(t, status);
+	reconcileInterruptedDelegations(t.delegations);
 	t.waiting = { reason, condition };
 	t.blockers = [reason];
 	savePoint(t, reason);
@@ -378,8 +399,9 @@ export const updateInput = z.strictObject({
 	criterion: n.optional(),
 	proof: z.uuid().optional(),
 	summary: fact.optional(),
+	cognitive: cognitiveUpdateSchema.optional(),
 });
-export function update(t: Task, value: unknown) {
+export function update(t: Task, value: unknown, maxHypotheses = 5) {
 	if (!running(t)) throw Error("No running task");
 	const x = updateInput.parse(value);
 	if (x.reconciled) {
@@ -433,6 +455,30 @@ export function update(t: Task, value: unknown) {
 	if (x.discovery) t.discoveries.push(x.discovery);
 	t.decisions = t.decisions.slice(-32);
 	t.discoveries = t.discoveries.slice(-32);
+	if (x.cognitive) {
+		if (!t.cognitive) {
+			t.cognitive = {
+				version: 1,
+				phase: "understanding",
+				thinkingMode: "auto",
+				interpretation: t.objective,
+				complexity: {
+					level: "moderate",
+					reason: "Initialized on cognitive update",
+					manuallyOverridden: false,
+				},
+				assumptions: [],
+				hypotheses: [],
+				decisions: [],
+				openQuestions: [],
+				risks: [],
+				critiques: [],
+				nextAction: "Continue investigation or implementation",
+				lastUpdated: new Date().toISOString(),
+			};
+		}
+		applyCognitiveUpdate(t.cognitive, x.cognitive, maxHypotheses);
+	}
 	if (x.done !== undefined) {
 		const s = t.plan[x.done];
 		if (

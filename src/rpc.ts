@@ -25,6 +25,12 @@ const card = z.strictObject({
 			cost: z.number().optional(),
 			cacheLow: z.boolean().optional(),
 			budget: z.string().optional(),
+			complexity: z.string().optional(),
+			cognitivePhase: z.string().optional(),
+			hypotheses: z.number().optional(),
+			confirmedHypotheses: z.number().optional(),
+			memories: z.number().optional(),
+			delegations: z.number().optional(),
 		})
 		.nullable(),
 });

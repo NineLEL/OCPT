@@ -11,6 +11,26 @@ export const capability = z.enum([
 ]);
 export type Name = z.infer<typeof capability>;
 const count = z.int().min(1).max(100);
+export const thinkingMode = z.enum(["auto", "on", "off"]);
+export type ThinkingMode = z.infer<typeof thinkingMode>;
+export const thinkingOptions = z.strictObject({
+	mode: thinkingMode.default("auto"),
+	defaultDepth: mode.default("balanced"),
+	maxHypotheses: z.int().min(1).max(12).default(5),
+	selfCritique: z.boolean().default(true),
+	persistWorkingMemory: z.boolean().default(true),
+});
+export const delegationMode = z.enum(["auto", "manual", "off"]);
+export const delegationOptions = z.strictObject({
+	enabled: z.boolean().default(true),
+	mode: delegationMode.default("auto"),
+	maxConcurrentWorkers: z.int().min(1).max(8).default(3),
+	maxWorkersPerObjective: z.int().min(1).max(20).default(5),
+	maxRetriesPerWorker: z.int().min(0).max(3).default(1),
+	allowParallelInvestigations: z.boolean().default(true),
+	allowParallelImplementations: z.boolean().default(false),
+	requireEvidence: z.boolean().default(true),
+});
 export const options = z.strictObject({
 	mode: mode.default("deep"),
 	auto: z.boolean().default(true),
@@ -27,6 +47,8 @@ export const options = z.strictObject({
 		.string()
 		.regex(/^[\w-]+\/[\w.-]+$/)
 		.optional(),
+	thinking: thinkingOptions.default(() => thinkingOptions.parse({})),
+	delegation: delegationOptions.default(() => delegationOptions.parse({})),
 });
 export type Options = z.infer<typeof options>;
 export const modes = {
@@ -34,17 +56,18 @@ export const modes = {
 		cycles: 6,
 		stalls: 2,
 		guide:
-			"Plan targeted milestones; check dependencies, verify and refine each change.",
+			"Investigate thoroughly, track competing hypotheses when uncertain, compare alternatives, challenge assumptions, and verify each change.",
 	},
 	balanced: {
 		cycles: 3,
 		stalls: 1,
-		guide: "Take one small step, minimize exploration and run a focused check.",
+		guide:
+			"Keep exploration targeted, track key assumptions, take one small step, and run a focused check.",
 	},
 	maximum: {
 		cycles: 10,
 		stalls: 3,
 		guide:
-			"Proactively sequence related in-scope items and check broader regressions when justified.",
+			"Use the full ThinkCycle when justified: broad evidence gathering, adversarial self-critique, specialist perspectives, and strong regression checks.",
 	},
 };
