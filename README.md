@@ -148,10 +148,19 @@ npm test
 npm run test:tui
 npm run lint
 npm run format:check
+npm run release:check
 npm run smoke
 npm run bench
 npm pack
 ```
+
+## Releases
+
+Every new version publishes an automated GitHub Release via [`.github/workflows/release.yml`](.github/workflows/release.yml) with the built `.tgz` package, SHA-256 checksum, and detailed release notes extracted from [CHANGELOG.md](CHANGELOG.md).
+
+1. Bump `version` in `package.json` and `package-lock.json`.
+2. Add a matching `## [X.Y.Z] - YYYY-MM-DD` section to [CHANGELOG.md](CHANGELOG.md) with `### Highlights`, detailed change bullets (`### What's New`, `### Improved`, `### Fixed`, etc.), and `### Upgrade & Install`.
+3. Run `npm run release:check` locally to verify the changelog gate passes, then push to `main` (or push tag `vX.Y.Z`). The workflow validates the changelog, runs format/lint/typecheck/tests, packs the tarball, and publishes the GitHub Release.
 
 `npm test` builds the package and schema before running Node tests. `npm run test:tui` uses OpenTUI's native test renderer after the build (tested with Node 26.12.1 and its experimental FFI support). `npm run format` formats source, tests, scripts and project configuration. Run the build before `smoke` or `bench`. Smoke needs `tar`, npm and OpenCode on PATH; it installs the packed production dependencies in a temporary directory (registry access may be needed), uses private standalone CLI processes and removes its fixture. `npm pack` rebuilds the distribution. The package has not been published to a registry.
 

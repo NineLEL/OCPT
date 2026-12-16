@@ -1,0 +1,162 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - package.json
+      - CHANGELOG.md
+      - .github/workflows/release.yml
+      - scripts/release-notes.mjs
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate changelog, tests, and package build without publishing a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ocpt-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate Changelog & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Resolve version and release status
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${TAG}."
+            exit 1
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+              echo "Release ${TAG} already exists on GitHub; skipping duplicate release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+            elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+              echo "Release ${TAG} exists; manual dispatch will validate and update release notes/assets."
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::GitHub Release ${TAG} already exists. Bump package.json and CHANGELOG.md for a new release."
+              exit 1
+            fi
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ "${VERSION}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Enforce detailed CHANGELOG.md and extract release notes
+        run: |
+          node scripts/release-notes.mjs \
+            --version "${{ steps.meta.outputs.version }}" \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --out release-notes.md
+
+      - name: Install dependencies
+        if: steps.meta.outputs.should_release == 'true' || inputs.dry_run == true
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run quality checks and unit tests
+        if: steps.meta.outputs.should_release == 'true' || inputs.dry_run == true
+        run: |
+          npm run format:check
+          npm run lint
+          npm run typecheck
+          npm test
+
+      - name: Pack release tarball and generate checksum
+        id: pack
+        if: steps.meta.outputs.should_release == 'true' || inputs.dry_run == true
+        run: |
+          TARBALL=$(npm pack --ignore-scripts | tail -n 1)
+          CHECKSUM_FILE="${TARBALL}.sha256"
+          sha256sum "${TARBALL}" > "${CHECKSUM_FILE}"
+          HASH=$(cut -d' ' -f1 "${CHECKSUM_FILE}")
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          echo "checksum_file=${CHECKSUM_FILE}" >> "$GITHUB_OUTPUT"
+
+          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${{ steps.meta.outputs.tag }}" | head -n 1 || true)
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "### Release Artifacts"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            echo "| \`${TARBALL}\` | \`${HASH}\` |"
+            if [[ -n "${PREV_TAG}" ]]; then
+              echo ""
+              echo "**Full Changelog:** https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${{ steps.meta.outputs.tag }}"
+            fi
+          } >> release-notes.md
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          TARBALL="${{ steps.pack.outputs.tarball }}"
+          CHECKSUM_FILE="${{ steps.pack.outputs.checksum_file }}"
+
+          EXTRA_ARGS=()
+          if [[ "${{ steps.meta.outputs.prerelease }}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          if [[ "${{ steps.meta.outputs.exists }}" == "true" ]]; then
+            gh release edit "${TAG}" \
+              --title "OCPT ${TAG}" \
+              --notes-file release-notes.md
+            gh release upload "${TAG}" "${TARBALL}" "${CHECKSUM_FILE}" --clobber
+          else
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              gh release create "${TAG}" \
+                "${TARBALL}" "${CHECKSUM_FILE}" \
+                --title "OCPT ${TAG}" \
+                --notes-file release-notes.md \
+                "${EXTRA_ARGS[@]}"
+            else
+              gh release create "${TAG}" \
+                "${TARBALL}" "${CHECKSUM_FILE}" \
+                --target "${GITHUB_SHA}" \
+                --title "OCPT ${TAG}" \
+                --notes-file release-notes.md \
+                "${EXTRA_ARGS[@]}"
+            fi
+          fi

@@ -20,3 +20,4 @@ opencode.jsonc
 *.log
 *.bak
 *.tmp
+release-notes.md

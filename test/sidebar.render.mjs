@@ -421,11 +421,25 @@ test("Mission Control panel renders Plan, Brain, Specialists, Telemetry and Hist
 	assert.ok(specScreen.includes("[Auto: ON]"), specScreen);
 
 	// Click [Enable] on ArchGuard row
+	const refreshedAfterEnable = Promise.withResolvers();
+	const prevInspect = f.rpc.inspect;
+	f.rpc.inspect = (args) =>
+		prevInspect(args).then((result) => {
+			if (
+				result.specialists.items.some(
+					(item) => item.name === "ArchGuard" && item.state === "active",
+				)
+			) {
+				refreshedAfterEnable.resolve(result);
+			}
+			return result;
+		});
 	const archRow = specScreen
 		.split("\n")
 		.findIndex((l) => l.includes("ArchGuard"));
 	const enableCol = specScreen.split("\n")[archRow].indexOf("[Enable]");
 	await view.mockMouse.click(enableCol + 1, archRow);
+	await refreshedAfterEnable.promise;
 	await view.waitForFrame((text) => text.includes("● ArchGuard"));
 
 	// Switch to Telemetry tab

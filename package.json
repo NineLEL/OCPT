@@ -10,6 +10,7 @@
 		"./config.schema.json": "./config.schema.json"
 	},
 	"files": [
+		"CHANGELOG.md",
 		"dist",
 		"docs",
 		"config.schema.json",
@@ -28,6 +29,7 @@
 		"test:tui": "node --conditions=browser --test test/sidebar.render.mjs",
 		"bench": "node scripts/bench.mjs",
 		"smoke": "node scripts/smoke.mjs",
+		"release:check": "node scripts/release-notes.mjs --check",
 		"prepack": "npm run build"
 	},
 	"dependencies": {
