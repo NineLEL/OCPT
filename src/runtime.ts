@@ -16,6 +16,7 @@ import {
 	completeDelegation,
 	createDelegation,
 	detectConflicts,
+	resolveDelegationConflict,
 	retryDelegation,
 } from "./delegation.js";
 import { consolidateExperience, diagnose } from "./diagnostics.js";
@@ -30,6 +31,7 @@ import {
 	after,
 	before,
 	checkCommand,
+	extractMutatedPaths,
 	highImpact,
 	Metrics,
 	risk,
@@ -37,6 +39,7 @@ import {
 import {
 	digest,
 	evaluate,
+	recordEvent,
 	resume,
 	rest,
 	running,
@@ -341,11 +344,23 @@ export class Runtime {
 		s.updateCapabilities(e.tools, indexed);
 		const guide = guidance(e.tools, indexed, s.router, t);
 		if (t) {
-			const memKey = `${t.id}:${t.objective}`;
+			const memKey = `${t.id}:${t.objective}:${t.cognitive?.hypotheses.length ?? 0}:${t.discoveries.length}:${t.failures}`;
 			if (s.memoryTaskKey !== memKey) {
 				s.memoryTaskKey = memKey;
+				const query =
+					`${t.objective} ${t.description === t.objective ? "" : t.description}`.trim();
 				const hits = await this.brain
-					.search(t.objective, { limit: 5, includeStale: true })
+					.search(query, {
+						limit: 6,
+						constraints: t.constraints,
+						hypotheses: t.cognitive?.hypotheses.map((h) => h.claim),
+						openQuestions: t.cognitive?.openQuestions,
+						discoveries: t.discoveries,
+						failures: t.blockers,
+						sourceTaskId: t.id,
+						includeStale: true,
+						includeDisputed: true,
+					})
 					.catch(() => []);
 				s.relevantMemories = hits.map((h) => h.memory);
 			}
@@ -502,7 +517,12 @@ export class Runtime {
 					);
 					return;
 				}
-				before(x, e.id, checkCommand(e.tool, e.input));
+				before(
+					x,
+					e.id,
+					checkCommand(e.tool, e.input),
+					extractMutatedPaths(e.tool, e.input),
+				);
 			});
 			if (impact) {
 				throw Error(
@@ -575,6 +595,7 @@ export class Runtime {
 				const diags = diagnose(task, s.metrics, this.settings, {
 					hasCodeGraph: caps.codegraph,
 					hasInspect: caps.aft.inspect,
+					memories: s.relevantMemories,
 				});
 				const packet = buildContextPacket(
 					task,
@@ -635,6 +656,7 @@ export class Runtime {
 			if (req.op === "add") {
 				const saved = await this.brain.add(
 					req.entry as Parameters<ProjectBrain["add"]>[0],
+					{ workspaceDir: this.host.location.directory },
 				);
 				s.memoryTaskKey = "";
 				return saved;
@@ -654,14 +676,41 @@ export class Runtime {
 			if (!s.task || !running(s.task)) throw Error("No running task");
 			const req = z
 				.strictObject({
-					op: z.enum(["plan", "complete", "fail", "retry", "conflicts"]),
+					op: z.enum([
+						"plan",
+						"complete",
+						"fail",
+						"retry",
+						"conflicts",
+						"resolve",
+					]),
 					assignment: z.unknown().optional(),
 					result: z.unknown().optional(),
 					taskId: z.string().max(64).optional(),
+					taskIds: z.array(z.string().max(64)).max(6).optional(),
+					resolution: z.string().max(600).optional(),
 				})
 				.parse(data);
 			if (req.op === "conflicts") {
 				return { conflicts: detectConflicts(s.task.delegations) };
+			}
+			if (req.op === "resolve") {
+				if (!req.taskIds?.length || !req.resolution)
+					throw Error("taskIds and resolution required");
+				let resolved = 0;
+				await this.change(id, (task) => {
+					resolved = resolveDelegationConflict(
+						task.delegations,
+						req.taskIds as string[],
+						req.resolution as string,
+					);
+					recordEvent(
+						task,
+						"conflict_resolved",
+						(req.resolution as string).slice(0, 140),
+					);
+				});
+				return { resolved, conflicts: detectConflicts(s.task.delegations) };
 			}
 			if (req.op === "plan") {
 				let created: ReturnType<typeof createDelegation> | undefined;
@@ -672,6 +721,11 @@ export class Runtime {
 						this.settings.delegation,
 					);
 					task.delegations.push(created);
+					recordEvent(
+						task,
+						"delegation_started",
+						`${created.task.role}: ${created.task.objective.slice(0, 110)}`,
+					);
 				});
 				if (!created) throw Error("Failed to create delegation");
 				return {
@@ -691,6 +745,11 @@ export class Runtime {
 						req.result,
 						this.settings.delegation,
 						req.op === "fail",
+					);
+					recordEvent(
+						task,
+						req.op === "fail" ? "delegation_failed" : "delegation_completed",
+						`${updated.task.role}: ${updated.result?.summary.slice(0, 110) ?? updated.status}`,
 					);
 				});
 				return {
@@ -722,12 +781,16 @@ export class Runtime {
 				update(task, data, this.settings.thinking.maxHypotheses),
 			);
 			if (t.status === "COMPLETED") {
-				await consolidateExperience(t, this.brain).catch(() => {});
+				await consolidateExperience(t, this.brain, {
+					workspaceDir: this.host.location.directory,
+				}).catch(() => {});
 			}
 			return {
 				status: t.status,
 				done: t.plan.flatMap((step, i) => (step.done ? [i] : [])),
-				verified: t.evidence.map((e) => e.criterion),
+				verified: t.evidence
+					.filter((e) => (e.status ?? "verified") === "verified")
+					.map((e) => e.criterion),
 				proofs: snapshot(t).proofs,
 			};
 		}

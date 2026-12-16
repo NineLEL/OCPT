@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
+import type { Options } from "./config.js";
 import {
 	adapt,
 	digest,
 	invalidate,
+	recordEvent,
 	rest,
 	savePoint,
 	type Task,
 } from "./state.js";
-import type { Options } from "./config.js";
 
 export type Observation = {
 	tool: string;
@@ -48,6 +49,82 @@ function category(
 		default:
 			return "test";
 	}
+}
+
+/**
+ * Extract concrete file/directory targets from a targeted check command.
+ * Returns undefined for global checks (e.g. `npm test`) so they invalidate conservatively.
+ */
+export function extractCheckScope(cmd: string): string[] | undefined {
+	const tokens = cmd.trim().split(/\s+/).slice(1);
+	const targets: string[] = [];
+	for (const tok of tokens) {
+		if (!tok || tok.startsWith("-")) continue;
+		if (
+			/^(?:run|test|check|typecheck|lint|build|validate|vitest|jest|tsc|pytest|ruff|biome|python|-m|--test)$/.test(
+				tok,
+			)
+		)
+			continue;
+		if (/[/.]/.test(tok)) {
+			targets.push(tok.replace(/^["']|["']$/g, ""));
+		}
+	}
+	return targets.length ? targets.slice(0, 8) : undefined;
+}
+
+/**
+ * Extract concrete file path(s) modified by a mutating tool call when determinable.
+ * Returns undefined for shell commands or unknown inputs to ensure conservative invalidation.
+ */
+export function extractMutatedPaths(
+	tool: string,
+	input: unknown,
+): string[] | undefined {
+	if (/^(shell|bash)$/.test(tool)) return undefined;
+	if (!input || typeof input !== "object") return undefined;
+	const obj = input as Record<string, unknown>;
+	const paths: string[] = [];
+
+	for (const key of ["path", "filePath", "file", "file_path", "target"]) {
+		const val = obj[key];
+		if (typeof val === "string" && val.trim()) paths.push(val.trim());
+	}
+	if (Array.isArray(obj.files)) {
+		for (const item of obj.files) {
+			if (typeof item === "string" && item.trim()) paths.push(item.trim());
+			else if (
+				item &&
+				typeof item === "object" &&
+				typeof (item as Record<string, unknown>).path === "string"
+			) {
+				paths.push(String((item as Record<string, unknown>).path).trim());
+			}
+		}
+	}
+	if (Array.isArray(obj.edits)) {
+		for (const item of obj.edits) {
+			if (
+				item &&
+				typeof item === "object" &&
+				typeof (item as Record<string, unknown>).path === "string"
+			) {
+				paths.push(String((item as Record<string, unknown>).path).trim());
+			}
+		}
+	}
+	if (tool === "patch" || tool === "apply_patch") {
+		const raw = JSON.stringify(input);
+		const matches = raw.matchAll(
+			/\*\*\* (?:Update|Add|Delete|Move to) File:\s*([^\s"\\]+)/g,
+		);
+		for (const m of matches) {
+			if (m[1]) paths.push(m[1]);
+		}
+	}
+
+	const unique = [...new Set(paths)].slice(0, 12);
+	return unique.length ? unique : undefined;
 }
 
 function passedTests(output: string) {
@@ -110,7 +187,12 @@ export function risk(tool: string, input: unknown) {
 	}
 	return true;
 }
-export function before(t: Task, id: string, check = false) {
+export function before(
+	t: Task,
+	id: string,
+	check = false,
+	mutatedPaths?: string[],
+) {
 	if (t.recovery.uncertain)
 		throw Error(
 			"Inspect the previous outcome and record reconciled before another action",
@@ -122,7 +204,7 @@ export function before(t: Task, id: string, check = false) {
 		t.recovery.checks[key] =
 			!t.waiting && t.recovery.pending.every((id) => id in t.recovery.checks);
 	} else {
-		invalidate(t);
+		invalidate(t, mutatedPaths);
 		savePoint(t, "Before potentially mutating action");
 	}
 	t.recovery.pending.push(key);
@@ -160,6 +242,13 @@ export function after(t: Task, event: Observation, settings: Options) {
 	}
 	if (failure) {
 		t.failures++;
+		if (check) {
+			recordEvent(
+				t,
+				"verification_failed",
+				`Check failed: ${command(input).slice(0, 120) || tool}`,
+			);
+		}
 		if (check || !pending)
 			adapt(
 				t,
@@ -194,6 +283,8 @@ export function after(t: Task, event: Observation, settings: Options) {
 	if (success) {
 		delete t.strategy.reason;
 		delete t.strategy.deferred;
+		const cmdText = command(input).trim();
+		const scope = extractCheckScope(cmdText);
 		t.proofs = [
 			...t.proofs.slice(-11),
 			{
@@ -202,6 +293,7 @@ export function after(t: Task, event: Observation, settings: Options) {
 				at: Date.now(),
 				check: checkName,
 				proof: digest(content),
+				...(scope?.length ? { scope } : {}),
 			},
 		];
 		t.failures = 0;

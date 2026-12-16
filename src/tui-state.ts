@@ -9,6 +9,7 @@ import {
 
 export type SidebarTab = "overview" | "plan" | "brain" | "tools";
 export type PanelTab =
+	| "overview"
 	| "plan"
 	| "brain"
 	| "specialists"

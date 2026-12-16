@@ -9,6 +9,7 @@ import {
 import { capability, mode, modes, type Options } from "./config.js";
 import {
 	delegationRecordSchema,
+	detectConflicts,
 	reconcileInterruptedDelegations,
 } from "./delegation.js";
 import { digest, fact, facts, sensitive } from "./safety.js";
@@ -59,12 +60,16 @@ const receipt = z.strictObject({
 	check: z
 		.enum(["build", "typecheck", "lint", "validate", "check", "test"])
 		.optional(),
+	scope: z.array(fact).max(12).optional(),
 });
 const evidence = z.strictObject({
 	criterion: n,
 	summary: fact,
 	receipt: receipt.nullable(),
 	at: n,
+	status: z.enum(["verified", "stale"]).default("verified"),
+	staleReason: fact.optional(),
+	scope: z.array(fact).max(12).optional(),
 });
 const checkpoint = z.strictObject({
 	at: n,
@@ -73,6 +78,17 @@ const checkpoint = z.strictObject({
 	done: z.array(n),
 	verified: z.array(n),
 	revision: n,
+});
+const timelineEvent = z.strictObject({
+	at: n,
+	kind: z.string().min(1).max(40),
+	detail: fact,
+});
+export type TimelineEvent = z.infer<typeof timelineEvent>;
+const planRevision = z.strictObject({
+	at: n,
+	reason: fact,
+	steps: n,
 });
 export const activation = z.strictObject({
 	name: capability,
@@ -91,6 +107,7 @@ export const schema = z.strictObject({
 			reason: fact.optional(),
 			last: fact.optional(),
 			deferred: n.optional(),
+			history: z.array(planRevision).max(12).optional(),
 		})
 		.default(() => ({ changes: 0 })),
 	description: fact,
@@ -117,6 +134,7 @@ export const schema = z.strictObject({
 	evidence: z.array(evidence),
 	lastVerified: checkpoint.nullable(),
 	checkpoints: z.array(checkpoint).max(32),
+	events: z.array(timelineEvent).max(48).default([]),
 	activations: z.array(activation).max(32),
 	created: n,
 	updated: n,
@@ -155,6 +173,19 @@ export const startInput = z.strictObject({
 	exclusions: facts.optional(),
 	priority: schema.shape.priority.optional(),
 });
+
+export function recordEvent(t: Task, kind: string, detail: string) {
+	try {
+		const clean = fact.parse(detail.slice(0, 240));
+		t.events = [
+			...(t.events ?? []).slice(-47),
+			{ at: Date.now(), kind, detail: clean },
+		];
+	} catch {
+		// Never store sensitive or malformed text in timeline events
+	}
+}
+
 export function create(
 	session: string,
 	input: unknown,
@@ -201,6 +232,7 @@ export function create(
 		evidence: [],
 		lastVerified: null,
 		checkpoints: [],
+		events: [],
 		activations: [],
 		created: now,
 		updated: now,
@@ -225,6 +257,7 @@ export function create(
 	});
 	transition(task, "PLANNING");
 	savePoint(task, "Objective accepted");
+	recordEvent(task, "task_created", task.objective.slice(0, 140));
 	return task;
 }
 const edges: Record<Status, Status[]> = {
@@ -259,11 +292,19 @@ export function running(t: Task) {
 	return !terminal(t) && !t.waiting;
 }
 export function covered(t: Task) {
+	const unresolvedHighConflict = detectConflicts(t.delegations).some(
+		(c) => !c.resolved && c.severity === "high",
+	);
 	return (
 		!t.recovery.uncertain &&
 		!t.recovery.pending.length &&
+		!unresolvedHighConflict &&
 		t.plan.every((s) => s.done) &&
-		t.criteria.every((_, i) => t.evidence.some((e) => e.criterion === i))
+		t.criteria.every((_, i) =>
+			t.evidence.some(
+				(e) => e.criterion === i && (e.status ?? "verified") === "verified",
+			),
+		)
 	);
 }
 function transition(t: Task, status: Status) {
@@ -290,7 +331,9 @@ export function savePoint(t: Task, reason: string) {
 		reason,
 		status: t.status,
 		done: t.plan.flatMap((x, i) => (x.done ? [i] : [])),
-		verified: t.evidence.map((e) => e.criterion),
+		verified: t.evidence
+			.filter((e) => (e.status ?? "verified") === "verified")
+			.map((e) => e.criterion),
 		revision: t.revision,
 	};
 	t.checkpoints = [...t.checkpoints.slice(-31), point];
@@ -309,6 +352,7 @@ export function rest(
 	t.waiting = { reason, condition };
 	t.blockers = [reason];
 	savePoint(t, reason);
+	recordEvent(t, blocked ? "task_blocked" : "task_paused", reason);
 }
 export function resume(t: Task, session: string) {
 	if (terminal(t)) throw Error("Task closed");
@@ -332,19 +376,94 @@ export function resume(t: Task, session: string) {
 	t.failures = 0;
 	t.observed = t.progress;
 	savePoint(t, "Resumed; reconcile unfinished work before retry");
+	recordEvent(t, "task_resumed", `Resumed in session ${session.slice(0, 24)}`);
 }
 export function close(t: Task, failed = false) {
 	transition(t, failed ? "FAILED" : "CANCELLED");
 	t.waiting = null;
 	savePoint(t, t.status);
+	recordEvent(t, failed ? "task_failed" : "task_cancelled", t.status);
 }
-export function invalidate(t: Task) {
+
+const SHARED_CONFIG_RE =
+	/(?:^|\/)(?:package(?:-lock)?\.json|tsconfig.*\.json|pnpm-lock\.yaml|yarn\.lock|biome\.json|config\.\w+|index\.\w+|types?\.\w+|schema\.\w+|shared\/|common\/|utils\/)/i;
+
+function normalizeFilePath(p: string): string {
+	return p.replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase().trim();
+}
+
+function pathStem(p: string): string {
+	const base = normalizeFilePath(p).split("/").pop() ?? "";
+	return base
+		.replace(/\.(?:test|spec)\.[a-z0-9]+$/i, "")
+		.replace(/\.[a-z0-9]+$/i, "");
+}
+
+function pathAffectsScope(mutatedPath: string, scope: string[]): boolean {
+	const norm = normalizeFilePath(mutatedPath);
+	const mStem = pathStem(norm);
+	return scope.some((entry) => {
+		const s = normalizeFilePath(entry);
+		if (!s) return true;
+		if (norm === s || norm.startsWith(`${s}/`) || s.startsWith(`${norm}/`))
+			return true;
+		if (norm.includes(s) || s.includes(norm)) return true;
+		const sStem = pathStem(s);
+		return Boolean(mStem && sStem && mStem.length >= 3 && mStem === sStem);
+	});
+}
+
+/**
+ * Impact-aware verification invalidation.
+ * - Unknown mutation paths or shared config/root files conservatively invalidate all evidence.
+ * - Specific, non-shared edits preserve provably independent scoped evidence while marking affected evidence stale.
+ */
+export function invalidate(t: Task, mutatedPaths?: string[]) {
 	t.proofs = [];
-	t.evidence = [];
 	for (const key of Object.keys(t.recovery.checks))
 		t.recovery.checks[key] = false;
-	t.lastVerified = null;
+
+	const cleanPaths = (mutatedPaths ?? [])
+		.map(normalizeFilePath)
+		.filter(Boolean);
+	const conservativeAll =
+		cleanPaths.length === 0 || cleanPaths.some((p) => SHARED_CONFIG_RE.test(p));
+
+	if (conservativeAll) {
+		t.evidence = [];
+		t.lastVerified = null;
+		return;
+	}
+
+	let invalidatedAny = false;
+	const nextEvidence: Task["evidence"] = [];
+	for (const ev of t.evidence) {
+		const scope = ev.scope ?? ev.receipt?.scope;
+		const provablyIndependent =
+			Boolean(scope?.length) &&
+			cleanPaths.every((p) => !pathAffectsScope(p, scope ?? []));
+		if (provablyIndependent) {
+			nextEvidence.push(ev);
+		} else {
+			invalidatedAny = true;
+			nextEvidence.push({
+				...ev,
+				status: "stale",
+				staleReason: `Affected by edit: ${cleanPaths[0]}`,
+			});
+		}
+	}
+	t.evidence = nextEvidence;
+	if (invalidatedAny) {
+		t.lastVerified = null;
+		recordEvent(
+			t,
+			"verification_stale",
+			`Evidence invalidated by edit to ${cleanPaths[0]}`,
+		);
+	}
 }
+
 export function beginVerification(t: Task) {
 	if (
 		t.spec?.changed ||
@@ -361,25 +480,37 @@ export function verify(
 	index: number,
 	summary: string,
 	proof?: string,
+	scope?: string[],
 ) {
 	const receipt = proof ? t.proofs.find((x) => x.id === proof) : null;
 	if (
 		!t.criteria[index] ||
 		receipt === undefined ||
 		t.evidence.some(
-			(e) => e.criterion === index || (proof && e.receipt?.id === proof),
+			(e) =>
+				(e.criterion === index && (e.status ?? "verified") === "verified") ||
+				(proof && e.receipt?.id === proof),
 		)
 	)
 		throw Error("Need an outstanding criterion and a fresh successful check");
 	beginVerification(t);
+	// Replace any stale evidence for the same criterion
+	t.evidence = t.evidence.filter((e) => e.criterion !== index);
+	const effectiveScope = scope?.length ? scope : receipt?.scope;
 	t.evidence.push({
 		criterion: index,
 		summary: fact.parse(summary),
 		at: Date.now(),
 		receipt,
+		status: "verified",
+		...(effectiveScope?.length ? { scope: effectiveScope } : {}),
 	});
 	t.progress++;
-	if (covered(t)) transition(t, "COMPLETED");
+	recordEvent(t, "verification_passed", `[${index}] ${summary.slice(0, 120)}`);
+	if (covered(t)) {
+		transition(t, "COMPLETED");
+		recordEvent(t, "task_completed", "All criteria verified");
+	}
 	t.lastVerified = savePoint(t, "Criterion verified");
 }
 export const updateInput = z.strictObject({
@@ -399,8 +530,12 @@ export const updateInput = z.strictObject({
 	criterion: n.optional(),
 	proof: z.uuid().optional(),
 	summary: fact.optional(),
+	scope: z.array(fact).max(12).optional(),
 	cognitive: cognitiveUpdateSchema.optional(),
 });
+
+const MAX_REPLANS = 6;
+
 export function update(t: Task, value: unknown, maxHypotheses = 5) {
 	if (!running(t)) throw Error("No running task");
 	const x = updateInput.parse(value);
@@ -410,12 +545,21 @@ export function update(t: Task, value: unknown, maxHypotheses = 5) {
 		t.recovery.uncertain = false;
 		t.discoveries.push(x.reconciled);
 		savePoint(t, "Outcome inspected");
+		recordEvent(t, "reconciled", x.reconciled.slice(0, 140));
 	}
 	if (x.strategy && !x.plan)
 		throw Error("Supply the revised plan with the strategy");
 	if (x.plan) {
 		if (JSON.stringify(x.plan).length > 3600)
 			throw Error("Condense milestones to 3600 characters");
+		// Reject duplicate milestone labels to prevent bloated/looping plans
+		const seenLabels = new Set<string>();
+		for (const s of x.plan) {
+			const norm = s.label.toLowerCase().trim();
+			if (seenLabels.has(norm))
+				throw Error("Duplicate milestone label in plan");
+			seenLabels.add(norm);
+		}
 		if (
 			x.plan.some((s, i) => s.depends.some((d) => d >= i)) ||
 			t.plan.some(
@@ -437,11 +581,28 @@ export function update(t: Task, value: unknown, maxHypotheses = 5) {
 			done: t.plan[i]?.done ?? false,
 		}));
 		if (JSON.stringify(revised) !== JSON.stringify(t.plan)) {
-			if (!t.plan.length) t.progress++;
-			else {
+			if (t.plan.length && t.strategy.changes >= MAX_REPLANS) {
+				throw Error(
+					`Replan limit reached (${MAX_REPLANS}); execute an active step or record a blocker`,
+				);
+			}
+			const revisionReason =
+				x.strategy ?? x.decision ?? "Revised remaining milestones";
+			if (!t.plan.length) {
+				t.progress++;
+				recordEvent(
+					t,
+					"plan_created",
+					`${revised.length} milestone(s) planned`,
+				);
+			} else {
 				t.strategy.changes++;
-				t.strategy.last =
-					x.strategy ?? x.decision ?? "Revised remaining milestones";
+				t.strategy.last = revisionReason;
+				t.strategy.history = [
+					...(t.strategy.history ?? []).slice(-11),
+					{ at: Date.now(), reason: revisionReason, steps: revised.length },
+				];
+				recordEvent(t, "plan_revised", revisionReason.slice(0, 140));
 			}
 			t.plan = revised;
 			delete t.strategy.reason;
@@ -451,11 +612,18 @@ export function update(t: Task, value: unknown, maxHypotheses = 5) {
 			savePoint(t, "Plan updated");
 		}
 	}
-	if (x.decision) t.decisions.push(x.decision);
-	if (x.discovery) t.discoveries.push(x.discovery);
+	if (x.decision) {
+		if (!t.decisions.includes(x.decision)) t.decisions.push(x.decision);
+		recordEvent(t, "decision", x.decision.slice(0, 140));
+	}
+	if (x.discovery) {
+		if (!t.discoveries.includes(x.discovery)) t.discoveries.push(x.discovery);
+		recordEvent(t, "discovery", x.discovery.slice(0, 140));
+	}
 	t.decisions = t.decisions.slice(-32);
 	t.discoveries = t.discoveries.slice(-32);
 	if (x.cognitive) {
+		const prevPhase = t.cognitive?.phase;
 		if (!t.cognitive) {
 			t.cognitive = {
 				version: 1,
@@ -473,11 +641,38 @@ export function update(t: Task, value: unknown, maxHypotheses = 5) {
 				openQuestions: [],
 				risks: [],
 				critiques: [],
-				nextAction: "Continue investigation or implementation",
+				nextAction: `Advance objective: ${t.objective.slice(0, 120)}`,
 				lastUpdated: new Date().toISOString(),
 			};
 		}
 		applyCognitiveUpdate(t.cognitive, x.cognitive, maxHypotheses);
+		if (x.cognitive.phase && x.cognitive.phase !== prevPhase) {
+			recordEvent(t, "phase_changed", `Phase -> ${x.cognitive.phase}`);
+		}
+		if (x.cognitive.hypothesis) {
+			const h = x.cognitive.hypothesis;
+			recordEvent(
+				t,
+				h.status === "rejected"
+					? "hypothesis_rejected"
+					: h.status === "confirmed"
+						? "hypothesis_confirmed"
+						: "hypothesis_updated",
+				`${h.id ?? "H"} [${h.status}]: ${h.claim.slice(0, 100)}`,
+			);
+		}
+		if (x.cognitive.decision) {
+			const d = x.cognitive.decision;
+			const canonical = `${d.id ?? `D${t.cognitive.decisions.length}`}: ${d.choice}`;
+			if (
+				!t.decisions.some(
+					(existing) => existing === canonical || existing === d.choice,
+				)
+			) {
+				t.decisions = [...t.decisions, canonical].slice(-32);
+			}
+			recordEvent(t, "decision", canonical.slice(0, 140));
+		}
 	}
 	if (x.done !== undefined) {
 		const s = t.plan[x.done];
@@ -494,24 +689,47 @@ export function update(t: Task, value: unknown, maxHypotheses = 5) {
 		delete t.strategy.deferred;
 		t.progress++;
 		savePoint(t, "Milestone checked");
+		recordEvent(t, "milestone_done", s.label.slice(0, 140));
 	}
 	if (x.wait || x.blocked)
 		rest(t, x.wait ?? x.blocked ?? "Waiting", x.condition, !!x.blocked);
 	if (x.criterion !== undefined) {
 		if (!x.summary || !x.proof)
 			throw Error("Provide observed proof and concise result");
-		verify(t, x.criterion, x.summary, x.proof);
+		verify(t, x.criterion, x.summary, x.proof, x.scope);
 	}
 }
+
+const RISK_PRIORITY = { high: 2, medium: 1, low: 0 } as const;
+
 export function ready(t: Task) {
+	// Count how many unfinished milestones depend on each candidate (critical-path priority)
+	const dependents = new Map<number, number>();
+	for (const step of t.plan) {
+		if (step.done) continue;
+		for (const d of step.depends) {
+			dependents.set(d, (dependents.get(d) ?? 0) + 1);
+		}
+	}
 	return t.plan
 		.flatMap((step, i) =>
 			!step.done && step.depends.every((d) => t.plan[d]?.done) ? [i] : [],
 		)
-		.sort(
-			(a, b) =>
-				Number(a === t.strategy.deferred) - Number(b === t.strategy.deferred),
-		);
+		.sort((a, b) => {
+			// 1. Deferred step goes last
+			const defDiff =
+				Number(a === t.strategy.deferred) - Number(b === t.strategy.deferred);
+			if (defDiff !== 0) return defDiff;
+			// 2. Milestones that unblock more downstream work go first
+			const depDiff = (dependents.get(b) ?? 0) - (dependents.get(a) ?? 0);
+			if (depDiff !== 0) return depDiff;
+			// 3. Higher risk milestones surface earlier to de-risk uncertainty
+			const riskDiff =
+				RISK_PRIORITY[t.plan[b]?.risk ?? "low"] -
+				RISK_PRIORITY[t.plan[a]?.risk ?? "low"];
+			if (riskDiff !== 0) return riskDiff;
+			return a - b;
+		});
 }
 export function adapt(t: Task, reason: string) {
 	if (t.strategy.reason || t.recovery.uncertain || !running(t)) return;
@@ -519,6 +737,7 @@ export function adapt(t: Task, reason: string) {
 	t.strategy.reason = reason;
 	if (candidates.length > 1) t.strategy.deferred = candidates[0];
 	savePoint(t, "Strategy review requested");
+	recordEvent(t, "strategy_adapt", reason.slice(0, 140));
 }
 export function evaluate(t: Task, settings: Options, now = Date.now()) {
 	if (!running(t)) return false;

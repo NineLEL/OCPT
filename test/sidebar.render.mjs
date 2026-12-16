@@ -514,3 +514,132 @@ test("prompt footer pill and composer attention banner react to task state and n
 	assert.ok(dlgFrame.includes("OCPT · Task overview"), dlgFrame);
 	assert.ok(dlgFrame.includes("[Open Mission Control]"), dlgFrame);
 });
+
+test("Scenario H: Mission Control Overview, Brain detail popup with confirmed forget, keyboard shortcuts, and narrow widths", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Harden retry timeout path");
+	await f.call({
+		action: "update",
+		data: JSON.stringify({
+			plan: [
+				{ label: "Inspect timeout handler", depends: [], risk: "high" },
+				{ label: "Patch retry loop", depends: [0], risk: "medium" },
+			],
+			done: 0,
+		}),
+	});
+	const mem = await f.r.brain.add({
+		category: "decision",
+		title: "Reuse idempotency key on retries",
+		content: "Never generate a new key on timeout retry",
+		tags: ["payment", "retry"],
+		evidence: [
+			{
+				type: "file",
+				reference: "src/payment/retry.ts",
+				provenance: "file",
+				observedAt: new Date().toISOString(),
+			},
+		],
+		status: "verified",
+	});
+
+	let confirmReply = false;
+	const confirms = [];
+	const inspectLoaded = Promise.withResolvers();
+	const rawInspect = f.rpc.inspect;
+	f.rpc.inspect = (args) =>
+		rawInspect(args).then((res) => {
+			inspectLoaded.resolve(res);
+			return res;
+		});
+
+	const env = await mountAll(t, f);
+	env.ctx.ui.dialog.confirm = async (opts) => {
+		confirms.push(opts);
+		return confirmReply;
+	};
+	env.ctx.ui.panel.open("ocpt");
+
+	// Keyboard shortcuts layer has 1-6 panel bindings active when panel is open
+	const commands = env.keymapLayers[0]().commands;
+	const brainKey = commands.find((c) => c.id === "ocpt.panel.tab.brain");
+	const overviewKey = commands.find((c) => c.id === "ocpt.panel.tab.overview");
+	assert.equal(brainKey?.bind, "3");
+	assert.equal(brainKey?.enabled(), true);
+	assert.equal(overviewKey?.bind, "1");
+
+	// Narrow 52-col panel renders cleanly without crashing
+	const view = await testRender(
+		() =>
+			env.slots.get("session.panel").render({
+				name: "ocpt",
+				sessionID: "s",
+				width: 52,
+				presentation: "panel",
+				focused: true,
+				focus: () => {},
+				close: () => env.ctx.ui.panel.close(),
+				toggleFullscreen: () => {},
+			}),
+		{ width: 52, height: 22 },
+	);
+	t.after(() => view.renderer.destroy());
+
+	await inspectLoaded.promise;
+	await view.waitForFrame((text) => text.includes("Inspect timeout handler"));
+
+	// Switch to Overview via keyboard command "1"
+	overviewKey.run();
+	const ovFrame = await view.waitForFrame((text) =>
+		text.includes("Next Action"),
+	);
+	assert.ok(ovFrame.includes("Harden retry timeout path"), ovFrame);
+
+	// Switch to Brain via keyboard command "3" and click memory to open detail popup
+	brainKey.run();
+	const brainFrame = await view.waitForFrame((text) =>
+		text.includes("Reuse idempotency key"),
+	);
+	const memRow = brainFrame
+		.split("\n")
+		.findIndex((l) => l.includes("Reuse idempotency key"));
+	assert.ok(memRow >= 0, brainFrame);
+	await view.mockMouse.click(4, memRow);
+
+	const popupRender = env.getDialog();
+	assert.equal(typeof popupRender, "function");
+	const popupView = await testRender(popupRender, { width: 64, height: 20 });
+	t.after(() => popupView.renderer.destroy());
+	await popupView.renderOnce();
+	const popupFrame = popupView.captureCharFrame();
+	assert.ok(popupFrame.includes("Evidence & Provenance"), popupFrame);
+	assert.ok(popupFrame.includes("src/payment/retry.ts"), popupFrame);
+	assert.ok(popupFrame.includes("[Forget Memory]"), popupFrame);
+
+	// Click [Forget Memory] with confirm=false -> memory preserved!
+	const forgetRow = popupFrame
+		.split("\n")
+		.findIndex((l) => l.includes("[Forget Memory]"));
+	const forgetCol = popupFrame
+		.split("\n")
+		[forgetRow].indexOf("[Forget Memory]");
+	await popupView.mockMouse.click(forgetCol + 2, forgetRow);
+	await new Promise((r) => setTimeout(r, 30));
+	assert.equal(confirms.length, 1);
+	assert.ok(await f.r.brain.get(mem.memory.id));
+
+	// Reopen and confirm=true -> memory forgotten!
+	confirmReply = true;
+	await view.mockMouse.click(4, memRow);
+	const popupView2 = await testRender(env.getDialog(), {
+		width: 64,
+		height: 20,
+	});
+	t.after(() => popupView2.renderer.destroy());
+	await popupView2.renderOnce();
+	await popupView2.mockMouse.click(forgetCol + 2, forgetRow);
+	await new Promise((r) => setTimeout(r, 60));
+	assert.equal(confirms.length, 2);
+	assert.equal(await f.r.brain.get(mem.memory.id), undefined);
+});

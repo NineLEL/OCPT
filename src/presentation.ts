@@ -1,7 +1,9 @@
 import { manifest } from "./capabilities/registry.js";
-import { hypothesisSummary } from "./cognitive.js";
+import { deriveNextAction, hypothesisSummary } from "./cognitive.js";
 import { capability, modes, type Options } from "./config.js";
-import type { Metrics } from "./observe.js";
+import { assessEvidenceQuality, detectConflicts } from "./delegation.js";
+import { diagnose } from "./diagnostics.js";
+import { Metrics } from "./observe.js";
 import type { Card, Inspection } from "./rpc.js";
 import type { Runtime } from "./runtime.js";
 import { ready, running, terminal, type Task } from "./state.js";
@@ -56,11 +58,22 @@ function buildPlanViews(t: Task) {
 function buildCriteriaViews(t: Task) {
 	return t.criteria.map((c, index) => {
 		const ev = t.evidence.find((e) => e.criterion === index);
+		const isFresh = Boolean(ev && (ev.status ?? "verified") === "verified");
+		const status: "verified" | "stale" | "pending" = isFresh
+			? "verified"
+			: ev?.status === "stale"
+				? "stale"
+				: "pending";
 		return {
 			index,
 			label: c === t.objective ? "Verify the objective" : line(c, 96),
-			verified: Boolean(ev),
+			verified: isFresh,
+			status,
+			...(ev?.staleReason ? { staleReason: line(ev.staleReason, 100) } : {}),
 			...(ev?.summary ? { summary: line(ev.summary, 112) } : {}),
+			...(ev?.receipt?.tool ? { receiptTool: ev.receipt.tool } : {}),
+			...(ev?.receipt?.check ? { receiptCheck: ev.receipt.check } : {}),
+			...(ev?.scope?.length ? { scope: ev.scope.slice(0, 4) } : {}),
 		};
 	});
 }
@@ -103,6 +116,16 @@ export function taskView(
 	const activeWorkers = t.delegations.filter(
 		(d) => d.status === "running" || d.status === "waiting",
 	).length;
+	const completedWorkers = t.delegations.filter(
+		(d) => d.status === "completed",
+	).length;
+	const unresolvedConflicts = detectConflicts(t.delegations).filter(
+		(c) => !c.resolved,
+	).length;
+	const freshVerified = t.evidence.filter(
+		(e) => (e.status ?? "verified") === "verified",
+	).length;
+	const staleCriteria = t.evidence.filter((e) => e.status === "stale").length;
 	const activeHypotheses = t.cognitive?.hypotheses
 		.filter((h) => h.status !== "rejected" && h.status !== "superseded")
 		.slice(0, 3)
@@ -117,6 +140,17 @@ export function taskView(
 	const criteriaPreview = t.criteria.length
 		? buildCriteriaViews(t).slice(0, 4)
 		: undefined;
+	const nextAction = !closed
+		? line(
+				deriveNextAction({
+					objective: t.objective,
+					cognitive: t.cognitive,
+					nextMilestone: next?.label,
+					blocker: t.blockers[0],
+				}),
+				112,
+			)
+		: "";
 	return {
 		label: paused
 			? "Paused"
@@ -138,12 +172,14 @@ export function taskView(
 		phase: t.status === "IN_PROGRESS" ? phases[t.phase] : "",
 		done: t.plan.filter((step) => step.done).length,
 		steps: t.plan.length,
-		verified: t.evidence.length,
+		verified: freshVerified,
 		criteria: t.criteria.length,
+		staleCriteria: staleCriteria || undefined,
 		cycle: t.round,
 		limit: maxCycles ?? modes[t.mode].cycles,
 		focus: line(focus, 96),
 		hint: t.waiting ? line(t.waiting.condition.replace(/^User: /, ""), 80) : "",
+		nextAction: nextAction || undefined,
 		complexity: t.cognitive?.complexity.level,
 		cognitivePhase: t.cognitive?.phase,
 		thinkingMode: t.cognitive?.thinkingMode,
@@ -151,12 +187,16 @@ export function taskView(
 		confirmedHypotheses: t.cognitive
 			? hypothesisSummary(t.cognitive).confirmed
 			: undefined,
+		openQuestions: t.cognitive?.openQuestions.length || undefined,
+		risksCount: t.cognitive?.risks.length || undefined,
 		delegations: t.delegations.length || undefined,
 		activeWorkers: activeWorkers || undefined,
+		completedWorkers: completedWorkers || undefined,
+		unresolvedConflicts: unresolvedConflicts || undefined,
 		specChanged: t.spec?.changed || undefined,
 		canPause: !closed && running(t),
 		canResume: !closed && !!t.waiting,
-		canVerify: !closed && t.evidence.length < t.criteria.length,
+		canVerify: !closed && freshVerified < t.criteria.length,
 		canStop: !closed,
 		sparkline,
 		planPreview,
@@ -211,13 +251,17 @@ export async function inspectSession(
 		view.canPause = false;
 		view.canResume = true;
 	}
-	const brainStats = await r.brain.stats().catch(() => ({
-		total: 0,
-		limit: 256,
-		byCategory: {},
-		byStatus: {},
-		recent: [],
-	}));
+	const [brainStats, allMemories, pruneList] = await Promise.all([
+		r.brain.stats().catch(() => ({
+			total: 0,
+			limit: 256,
+			byCategory: {},
+			byStatus: {},
+			recent: [],
+		})),
+		r.brain.list().catch(() => []),
+		r.brain.pruneCandidates().catch(() => []),
+	]);
 	const activeSet = new Set(s?.router.active.keys() ?? []);
 	const disabledSet = new Set(s?.router.disabled ?? r.settings.disabled);
 	const auto = s?.router.auto ?? r.settings.auto;
@@ -230,6 +274,22 @@ export async function inspectSession(
 				.map(([name, ms]) => ({ name, ms: Math.round(ms) }))
 		: [];
 	const u = task?.usage;
+	const conflicts = task ? detectConflicts(task.delegations) : [];
+	const diags = task
+		? diagnose(task, m ?? new Metrics(), r.settings, {
+				hasCodeGraph: s?.capabilities?.codegraph,
+				hasInspect: s?.capabilities?.aft.inspect,
+				memories: s?.relevantMemories,
+			})
+		: [];
+	const staleCount = task
+		? task.evidence.filter((e) => e.status === "stale").length
+		: 0;
+	const verifiedCount = task
+		? task.evidence.filter((e) => (e.status ?? "verified") === "verified")
+				.length
+		: 0;
+
 	return {
 		task:
 			task && view
@@ -245,10 +305,12 @@ export async function inspectSession(
 						steps: view.steps,
 						verified: view.verified,
 						criteria: view.criteria,
+						staleCriteria: staleCount,
 						cycle: view.cycle,
 						limit: view.limit,
 						focus: view.focus,
 						hint: view.hint,
+						nextAction: view.nextAction ?? view.focus ?? "",
 						waitingReason: task.waiting
 							? line(task.waiting.reason, 160)
 							: undefined,
@@ -262,6 +324,13 @@ export async function inspectSession(
 						strategyLast: task.strategy.last
 							? line(task.strategy.last, 160)
 							: undefined,
+						planHistory: (task.strategy.history ?? [])
+							.slice(-8)
+							.map((entry) => ({
+								at: entry.at,
+								reason: line(entry.reason, 140),
+								steps: entry.steps,
+							})),
 						plan: buildPlanViews(task),
 						criteriaList: buildCriteriaViews(task),
 						blockers: task.blockers.slice(-6).map((b) => line(b, 160)),
@@ -272,6 +341,14 @@ export async function inspectSession(
 							const reason = task.checkpoints.at(-1)?.reason;
 							return reason ? line(reason, 140) : undefined;
 						})(),
+						events: (task.events ?? [])
+							.slice(-24)
+							.reverse()
+							.map((ev) => ({
+								at: ev.at,
+								kind: ev.kind,
+								detail: line(ev.detail, 140),
+							})),
 						canPause: Boolean(view.canPause),
 						canResume: Boolean(view.canResume),
 						canVerify: Boolean(view.canVerify),
@@ -285,11 +362,35 @@ export async function inspectSession(
 					complexity: task.cognitive.complexity.level,
 					reason: line(task.cognitive.complexity.reason, 180),
 					nextAction: line(task.cognitive.nextAction, 180),
+					assumptions: task.cognitive.assumptions.slice(-10).map((a) => ({
+						id: a.id,
+						description: line(a.description, 140),
+						status: a.status,
+					})),
 					hypotheses: task.cognitive.hypotheses.map((h) => ({
 						id: h.id,
 						status: h.status,
 						confidence: h.confidence,
 						claim: line(h.claim, 140),
+						evidence: h.evidence.slice(0, 6).map((e) => line(e, 140)),
+						contradictingEvidence: (h.contradictingEvidence ?? [])
+							.slice(0, 6)
+							.map((e) => line(e, 140)),
+						rejectionReason: h.rejectionReason
+							? line(h.rejectionReason, 140)
+							: undefined,
+						nextAction: h.nextAction ? line(h.nextAction, 140) : undefined,
+					})),
+					decisions: task.cognitive.decisions.slice(-12).map((d) => ({
+						id: d.id,
+						choice: line(d.choice, 140),
+						rationale: line(d.rationale, 200),
+						alternatives: d.alternatives.slice(0, 4).map((a) => line(a, 100)),
+						consequences: d.consequences.slice(0, 4).map((c) => line(c, 100)),
+						evidence: (d.evidence ?? []).slice(0, 6).map((e) => line(e, 120)),
+						confidence: d.confidence ?? 0.75,
+						status: d.status ?? "active",
+						supersededBy: d.supersededBy,
 					})),
 					openQuestions: task.cognitive.openQuestions
 						.slice(-6)
@@ -302,6 +403,39 @@ export async function inspectSession(
 			role: d.task.role,
 			status: d.status,
 			goal: line(d.task.objective, 120),
+			scope: d.task.scope.slice(0, 4).map((sc) => line(sc, 80)),
+			summary: d.result?.summary ? line(d.result.summary, 160) : undefined,
+			confidence: d.result?.confidence,
+			evidenceQuality: d.result
+				? (d.result.evidenceQuality ?? assessEvidenceQuality(d.result))
+				: undefined,
+			findings: (d.result?.findings ?? []).slice(0, 6).map((f) => line(f, 140)),
+			evidence: (d.result?.evidence ?? []).slice(0, 6).map((e) => line(e, 120)),
+			risks: (d.result?.risks ?? []).slice(0, 5).map((rk) => line(rk, 140)),
+			recommendations: (d.result?.recommendations ?? [])
+				.slice(0, 5)
+				.map((rec) => line(rec, 140)),
+			unresolvedQuestions: (d.result?.unresolvedQuestions ?? [])
+				.slice(0, 4)
+				.map((q) => line(q, 140)),
+			conflictResolved: d.conflictResolved,
+		})),
+		conflicts: conflicts.slice(0, 6).map((c) => ({
+			taskIds: c.taskIds,
+			roles: c.roles,
+			topic: line(c.topic, 80),
+			reason: line(c.reason, 160),
+			evidenceA: c.evidenceA.slice(0, 3).map((e) => line(e, 100)),
+			evidenceB: c.evidenceB.slice(0, 3).map((e) => line(e, 100)),
+			severity: c.severity,
+			resolved: c.resolved,
+		})),
+		diagnostics: diags.slice(0, 6).map((d) => ({
+			kind: d.kind,
+			severity: d.severity,
+			message: line(d.message, 140),
+			why: line(d.why, 160),
+			recommendation: line(d.recommendation, 160),
 		})),
 		specialists: {
 			auto,
@@ -324,12 +458,31 @@ export async function inspectSession(
 			limit: brainStats.limit,
 			byCategory: brainStats.byCategory,
 			byStatus: brainStats.byStatus,
-			recent: brainStats.recent.slice(0, 12).map((entry) => ({
+			pruneCount: pruneList.length,
+			recent: allMemories.slice(0, 48).map((entry) => ({
 				id: entry.id,
 				category: entry.category,
 				status: entry.status,
-				title: line(entry.title, 96),
+				outcome: entry.outcome,
+				title: line(entry.title, 104),
+				content: line(entry.content, 360),
 				confidence: entry.confidence,
+				tags: entry.tags.slice(0, 8),
+				files: entry.files.slice(0, 8),
+				symbols: entry.symbols.slice(0, 8),
+				evidence: entry.evidence.slice(0, 6).map((ev) => ({
+					type: ev.type,
+					reference: line(ev.reference, 140),
+					summary: ev.summary ? line(ev.summary, 140) : undefined,
+					provenance: ev.provenance,
+					observedAt: ev.observedAt,
+				})),
+				relatedIds: entry.relatedIds.slice(0, 6),
+				contradictsIds: entry.contradictsIds.slice(0, 6),
+				staleReason: entry.staleReason
+					? line(entry.staleReason, 140)
+					: undefined,
+				updatedAt: entry.updatedAt,
 			})),
 		},
 		telemetry: {
@@ -344,6 +497,11 @@ export async function inspectSession(
 			cacheLow: u ? cacheWarning(u, r.settings.cacheWarningPercent) : false,
 			sparkline: task ? (buildSparkline(task) ?? []) : [],
 			budget: u ? budgetLabel(u, r.settings) || undefined : undefined,
+			continuations: task?.cycles ?? 0,
+			delegationCount: task?.delegations.length ?? 0,
+			verifiedCount,
+			staleCount,
+			durationMs: task ? Math.max(0, Date.now() - task.created) : undefined,
 			sessionCalls,
 			failures: m?.failures ?? 0,
 			loops: m?.loops ?? 0,
@@ -392,10 +550,16 @@ export function describe(t: Task, maxCycles?: number) {
 		...t.plan.map((step) => `${step.done ? "✓" : "○"}  ${line(step.label)}`),
 		"",
 		`Verification   ${v.verified}/${v.criteria} criteria`,
-		...t.criteria.map(
-			(c, i) =>
-				`${t.evidence.some((e) => e.criterion === i) ? "✓" : "○"}  ${i}  ${c === t.objective ? "Verify the objective" : line(c)}`,
-		),
+		...t.criteria.map((c, i) => {
+			const ev = t.evidence.find((e) => e.criterion === i);
+			const icon =
+				ev && (ev.status ?? "verified") === "verified"
+					? "✓"
+					: ev?.status === "stale"
+						? "▲"
+						: "○";
+			return `${icon}  ${i}  ${c === t.objective ? "Verify the objective" : line(c)}`;
+		}),
 		"",
 		...(t.waiting
 			? [`Resume: ${line(t.waiting.condition.replace(/^User: /, ""))}`]

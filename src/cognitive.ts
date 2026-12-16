@@ -29,11 +29,15 @@ export const hypothesisStatus = z.enum([
 	"proposed",
 	"investigating",
 	"supported",
+	"challenged",
 	"confirmed",
 	"rejected",
 	"superseded",
 ]);
 export type HypothesisStatus = z.infer<typeof hypothesisStatus>;
+
+export const decisionStatus = z.enum(["active", "superseded", "needs_review"]);
+export type DecisionStatus = z.infer<typeof decisionStatus>;
 
 export const assumptionSchema = z.strictObject({
 	id: z.string().regex(/^[\w-]{1,32}$/),
@@ -46,6 +50,9 @@ export const hypothesisSchema = z.strictObject({
 	claim: fact,
 	confidence: z.number().min(0).max(1),
 	evidence: z.array(fact).max(12),
+	contradictingEvidence: z.array(fact).max(12).default([]),
+	rejectionReason: fact.optional(),
+	nextAction: fact.optional(),
 	status: hypothesisStatus,
 });
 export type Hypothesis = z.infer<typeof hypothesisSchema>;
@@ -56,6 +63,15 @@ export const decisionSchema = z.strictObject({
 	alternatives: z.array(fact).max(8),
 	rationale: fact,
 	consequences: z.array(fact).max(8),
+	constraints: z.array(fact).max(8).default([]),
+	evidence: z.array(fact).max(12).default([]),
+	criteria: z.array(z.int().nonnegative()).max(12).default([]),
+	confidence: z.number().min(0).max(1).default(0.75),
+	status: decisionStatus.default("active"),
+	supersededBy: z
+		.string()
+		.regex(/^[\w-]{1,32}$/)
+		.optional(),
 });
 export type StructuredDecision = z.infer<typeof decisionSchema>;
 
@@ -260,6 +276,45 @@ export function effectiveDepth(
 	return "balanced";
 }
 
+export interface ExecutionDimensions {
+	reasoningDepth: Options["mode"];
+	autonomy: Options["mode"];
+	verificationStrictness: "standard" | "thorough" | "strict";
+	explorationFocus: "minimal" | "targeted" | "deep";
+}
+
+/**
+ * Separate reasoning depth from execution autonomy and verification strictness
+ * without introducing breaking configuration options.
+ */
+export function executionDimensions(
+	level: ComplexityLevel,
+	taskMode: Options["mode"],
+	thinking: Options["thinking"],
+): ExecutionDimensions {
+	const reasoningDepth = effectiveDepth(level, taskMode, thinking);
+	const verificationStrictness =
+		level === "critical" || taskMode === "maximum"
+			? "strict"
+			: level === "complex" || reasoningDepth === "deep"
+				? "thorough"
+				: "standard";
+	const explorationFocus =
+		thinking.mode === "off" || level === "trivial"
+			? "minimal"
+			: level === "complex" ||
+					level === "critical" ||
+					reasoningDepth === "maximum"
+				? "deep"
+				: "targeted";
+	return {
+		reasoningDepth,
+		autonomy: taskMode,
+		verificationStrictness,
+		explorationFocus,
+	};
+}
+
 export function createCognitiveState(
 	input: ComplexityInput,
 	settings: Options,
@@ -273,7 +328,7 @@ export function createCognitiveState(
 	);
 	const nextAction =
 		stages[1] === "investigating"
-			? "Investigate relevant files, symbols, and constraints"
+			? "Inspect relevant files, symbols, and constraints"
 			: "Implement the scoped change and verify";
 	return cognitiveStateSchema.parse({
 		version: 1,
@@ -320,6 +375,9 @@ export const cognitiveUpdateSchema = z.strictObject({
 			claim: fact,
 			confidence: z.number().min(0).max(1).default(0.5),
 			evidence: z.array(fact).max(12).default([]),
+			contradictingEvidence: z.array(fact).max(12).default([]),
+			rejectionReason: fact.optional(),
+			nextAction: fact.optional(),
 			status: hypothesisStatus.default("proposed"),
 		})
 		.optional(),
@@ -333,6 +391,15 @@ export const cognitiveUpdateSchema = z.strictObject({
 			alternatives: z.array(fact).max(8).default([]),
 			rationale: fact,
 			consequences: z.array(fact).max(8).default([]),
+			constraints: z.array(fact).max(8).default([]),
+			evidence: z.array(fact).max(12).default([]),
+			criteria: z.array(z.int().nonnegative()).max(12).default([]),
+			confidence: z.number().min(0).max(1).default(0.75),
+			status: decisionStatus.default("active"),
+			supersedes: z
+				.string()
+				.regex(/^[\w-]{1,32}$/)
+				.optional(),
 		})
 		.optional(),
 	openQuestion: fact.optional(),
@@ -379,21 +446,54 @@ export function applyCognitiveUpdate(
 	if (patch.hypothesis) {
 		const id = patch.hypothesis.id ?? `H${state.hypotheses.length + 1}`;
 		const existing = state.hypotheses.find((h) => h.id === id);
+		const combinedEvidence = existing
+			? [
+					...new Set([...existing.evidence, ...patch.hypothesis.evidence]),
+				].slice(-12)
+			: [...patch.hypothesis.evidence];
+		const combinedContra = existing
+			? [
+					...new Set([
+						...(existing.contradictingEvidence ?? []),
+						...patch.hypothesis.contradictingEvidence,
+					]),
+				].slice(-12)
+			: [...patch.hypothesis.contradictingEvidence];
+
+		// Guardrail: never confirm a hypothesis without concrete supporting evidence
+		let nextStatus: HypothesisStatus = patch.hypothesis.status;
+		if (nextStatus === "confirmed" && combinedEvidence.length === 0) {
+			nextStatus =
+				patch.hypothesis.confidence >= 0.7 ? "supported" : "investigating";
+		}
+
+		const rejectionReason =
+			nextStatus === "rejected"
+				? (patch.hypothesis.rejectionReason ??
+					combinedContra.at(-1) ??
+					patch.hypothesis.evidence.at(-1) ??
+					existing?.rejectionReason)
+				: patch.hypothesis.rejectionReason;
+
 		if (existing) {
 			existing.claim = patch.hypothesis.claim;
 			existing.confidence = patch.hypothesis.confidence;
-			existing.status = patch.hypothesis.status;
-			for (const ev of patch.hypothesis.evidence) {
-				if (!existing.evidence.includes(ev)) existing.evidence.push(ev);
-			}
-			existing.evidence = existing.evidence.slice(-12);
+			existing.status = nextStatus;
+			existing.evidence = combinedEvidence;
+			existing.contradictingEvidence = combinedContra;
+			if (rejectionReason) existing.rejectionReason = rejectionReason;
+			if (patch.hypothesis.nextAction)
+				existing.nextAction = patch.hypothesis.nextAction;
 		} else {
 			state.hypotheses.push({
 				id,
 				claim: patch.hypothesis.claim,
 				confidence: patch.hypothesis.confidence,
-				evidence: patch.hypothesis.evidence,
-				status: patch.hypothesis.status,
+				evidence: combinedEvidence,
+				contradictingEvidence: combinedContra,
+				rejectionReason,
+				nextAction: patch.hypothesis.nextAction,
+				status: nextStatus,
 			});
 			const limit = Math.max(1, Math.min(12, maxHypotheses));
 			if (state.hypotheses.length > limit) {
@@ -408,12 +508,30 @@ export function applyCognitiveUpdate(
 
 	if (patch.decision) {
 		const id = patch.decision.id ?? `D${state.decisions.length + 1}`;
+		if (patch.decision.supersedes) {
+			const prior = state.decisions.find(
+				(d) => d.id === patch.decision?.supersedes,
+			);
+			if (prior) {
+				prior.status = "superseded";
+				prior.supersededBy = id;
+			}
+		}
 		const existing = state.decisions.find((d) => d.id === id);
 		if (existing) {
 			existing.choice = patch.decision.choice;
 			existing.alternatives = patch.decision.alternatives;
 			existing.rationale = patch.decision.rationale;
 			existing.consequences = patch.decision.consequences;
+			existing.constraints = patch.decision.constraints;
+			existing.evidence = [
+				...new Set([...(existing.evidence ?? []), ...patch.decision.evidence]),
+			].slice(-12);
+			existing.criteria = [
+				...new Set([...(existing.criteria ?? []), ...patch.decision.criteria]),
+			].slice(-12);
+			existing.confidence = patch.decision.confidence;
+			existing.status = patch.decision.status;
 		} else {
 			state.decisions.push({
 				id,
@@ -421,6 +539,11 @@ export function applyCognitiveUpdate(
 				alternatives: patch.decision.alternatives,
 				rationale: patch.decision.rationale,
 				consequences: patch.decision.consequences,
+				constraints: patch.decision.constraints,
+				evidence: patch.decision.evidence,
+				criteria: patch.decision.criteria,
+				confidence: patch.decision.confidence,
+				status: patch.decision.status,
 			});
 			state.decisions = state.decisions.slice(-16);
 		}
@@ -446,6 +569,67 @@ export function applyCognitiveUpdate(
 	if (patch.nextAction) state.nextAction = patch.nextAction;
 	state.lastUpdated = new Date().toISOString();
 	return state;
+}
+
+const GENERIC_ACTIONS =
+	/^(?:continue investigating|proceed with implementation|check the results|continue investigation or implementation|continue working|keep going|implement the scoped change and verify|inspect relevant files, symbols, and constraints|investigate relevant files, symbols, and constraints)\.?$/i;
+
+export interface NextActionInput {
+	objective: string;
+	cognitive?: CognitiveState;
+	nextMilestone?: string;
+	unverifiedCriterion?: string;
+	staleCriterion?: string;
+	conflictReason?: string;
+	blocker?: string;
+}
+
+/**
+ * Produce a concrete, actionable next step grounded in current task state.
+ * Preserves explicit specific next actions while replacing generic placeholders.
+ */
+export function deriveNextAction(input: NextActionInput): string {
+	const explicit = input.cognitive?.nextAction?.trim();
+	if (explicit && !GENERIC_ACTIONS.test(explicit)) {
+		return explicit;
+	}
+	if (input.blocker) {
+		return `Resolve blocker: ${input.blocker}`;
+	}
+	if (input.conflictReason) {
+		return `Reconcile specialist conflict before proceeding: ${input.conflictReason}`;
+	}
+	const activeHyp = input.cognitive?.hypotheses
+		.filter(
+			(h) =>
+				h.status === "investigating" ||
+				h.status === "proposed" ||
+				h.status === "challenged",
+		)
+		.toSorted((a, b) => b.confidence - a.confidence)[0];
+	if (activeHyp) {
+		return activeHyp.nextAction
+			? `${activeHyp.id}: ${activeHyp.nextAction}`
+			: `Gather direct evidence to test ${activeHyp.id} (${activeHyp.claim.slice(0, 96)})`;
+	}
+	const openQ = input.cognitive?.openQuestions[0];
+	if (openQ) {
+		return `Answer open question: ${openQ.slice(0, 120)}`;
+	}
+	if (input.nextMilestone) {
+		return `Execute milestone: ${input.nextMilestone}`;
+	}
+	if (input.staleCriterion) {
+		return `Re-verify stale criterion with fresh check: ${input.staleCriterion}`;
+	}
+	if (input.unverifiedCriterion) {
+		const target =
+			input.unverifiedCriterion === input.objective
+				? "the active objective"
+				: input.unverifiedCriterion;
+		return `Verify criterion with observed proof: ${target}`;
+	}
+	return "Identify the next concrete milestone or verification check";
 }
 
 export function critiqueChecklist(

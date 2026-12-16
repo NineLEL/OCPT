@@ -94,9 +94,14 @@ export const delegationTaskSchema = z.strictObject({
 });
 export type DelegationTask = z.infer<typeof delegationTaskSchema>;
 
+export const evidenceQualitySchema = z.enum(["strong", "moderate", "weak"]);
+export type EvidenceQuality = z.infer<typeof evidenceQualitySchema>;
+
 export const delegationResultSchema = z.strictObject({
 	taskId: z.string().min(1).max(64),
 	summary: fact,
+	confidence: z.number().min(0).max(1).default(0.7),
+	evidenceQuality: evidenceQualitySchema.optional(),
 	findings: facts.default([]),
 	evidence: facts.default([]),
 	recommendations: facts.default([]),
@@ -125,6 +130,8 @@ export const delegationRecordSchema = z.strictObject({
 	updatedAt: z.string().min(1).max(64),
 	result: delegationResultSchema.optional(),
 	conflictNote: fact.optional(),
+	conflictResolved: z.boolean().optional(),
+	resolutionNote: fact.optional(),
 });
 export type DelegationRecord = z.infer<typeof delegationRecordSchema>;
 
@@ -147,10 +154,15 @@ export interface SpecialistSelectionInput {
 	complexity: ComplexityLevel;
 	mode: Options["mode"];
 	config: Options["delegation"];
+	hypotheses?: string[];
+	risks?: string[];
+	openQuestions?: string[];
+	diagnostics?: string[];
 }
 
 /**
- * Dynamically select the minimal relevant specialist roles for a task.
+ * Dynamically select the minimal relevant specialist roles for a task,
+ * incorporating task signals, hypotheses, risks, open questions, and diagnostics.
  * Never spawns specialists for trivial/simple tasks or when delegation is off.
  */
 export function selectSpecialists(
@@ -160,26 +172,33 @@ export function selectSpecialists(
 	if (input.complexity === "trivial" || input.complexity === "simple")
 		return [];
 
-	const text = `${input.objective} ${input.description ?? ""}`;
+	const text = [
+		input.objective,
+		input.description ?? "",
+		...(input.hypotheses ?? []),
+		...(input.risks ?? []),
+		...(input.openQuestions ?? []),
+	].join(" ");
+	const diags = new Set(input.diagnostics ?? []);
 	const roles: SpecialistRole[] = [];
 	const push = (r: SpecialistRole) => {
 		if (!roles.includes(r)) roles.push(r);
 	};
 
 	const isBug =
-		/\b(bug|crash|fail|error|broken|race|leak|deadlock|regression|fix)\b/i.test(
+		/\b(bug|crash|fail|error|broken|race|leak|deadlock|regression|fix|timeout)\b/i.test(
 			text,
 		);
 	const isArch =
-		/\b(architect|refactor|redesign|subsystem|boundary|migration|module|api)\b/i.test(
+		/\b(architect|refactor|redesign|subsystem|boundary|migration|module|api|coupling)\b/i.test(
 			text,
 		);
 	const isSec =
-		/\b(security|auth|permission|credential|secret|encrypt|xss|sqli|injection|audit)\b/i.test(
+		/\b(security|auth|permission|credential|secret|encrypt|xss|sqli|injection|audit|token)\b/i.test(
 			text,
 		);
 	const isPerf =
-		/\b(perf|performance|slow|latency|memory|allocat|bottleneck|optimiz|cpu)\b/i.test(
+		/\b(perf|performance|slow|latency|memory|allocat|bottleneck|optimiz|cpu|throughput)\b/i.test(
 			text,
 		);
 	const isTest = /\b(test|coverage|regression|flaky|spec|verify)\b/i.test(text);
@@ -188,8 +207,10 @@ export function selectSpecialists(
 		if (isSec) push("Security");
 		else if (isPerf) push("Optimizer");
 		else if (isArch) push("Architect");
-		else if (isBug) push("Explorer");
-		if (isTest || isBug) push("Tester");
+		else if (isBug || diags.has("investigation_loop")) push("Explorer");
+		if (isTest || isBug || diags.has("verification_gap")) push("Tester");
+		if (diags.has("repeated_failure") && !roles.includes("Reviewer"))
+			push("Reviewer");
 		return roles.slice(0, Math.min(2, input.config.maxWorkersPerObjective));
 	}
 
@@ -202,7 +223,8 @@ export function selectSpecialists(
 		input.mode === "maximum" ||
 		input.complexity === "critical" ||
 		isArch ||
-		isSec
+		isSec ||
+		diags.has("repeated_failure")
 	) {
 		push("Reviewer");
 	}
@@ -229,6 +251,28 @@ function scopesOverlap(a: string[], b: string[]): boolean {
 				y === "*",
 		),
 	);
+}
+
+const CONCRETE_EVIDENCE_RE =
+	/(?:[\w./-]+\.[a-z0-9]{1,8}(?::\d+)?|\b(?:test|pass|passed|exit code 0|sha256|line \d+|symbol|stack trace)\b)/i;
+
+export function assessEvidenceQuality(
+	result: Pick<DelegationResult, "evidence" | "verification" | "findings">,
+): EvidenceQuality {
+	const concrete = result.evidence.filter((e) =>
+		CONCRETE_EVIDENCE_RE.test(e),
+	).length;
+	const hasVerify = result.verification.length > 0;
+	if (
+		(concrete >= 2 || (concrete >= 1 && hasVerify)) &&
+		result.findings.length >= 1
+	) {
+		return "strong";
+	}
+	if (concrete >= 1 || result.evidence.length >= 2) {
+		return "moderate";
+	}
+	return "weak";
 }
 
 /**
@@ -345,8 +389,11 @@ export function completeDelegation(
 		);
 	}
 
+	result.evidenceQuality =
+		result.evidenceQuality ?? assessEvidenceQuality(result);
 	record.result = result;
 	record.status = failed ? "failed" : "completed";
+	record.conflictResolved = false;
 	record.updatedAt = new Date().toISOString();
 	return record;
 }
@@ -370,6 +417,27 @@ export function retryDelegation(
 	return record;
 }
 
+export function resolveDelegationConflict(
+	records: DelegationRecord[],
+	taskIds: string[],
+	resolutionNote: string,
+): number {
+	const note = fact.parse(resolutionNote);
+	const set = new Set(taskIds);
+	let count = 0;
+	const now = new Date().toISOString();
+	for (const rec of records) {
+		if (set.has(rec.task.id)) {
+			rec.conflictResolved = true;
+			rec.resolutionNote = note;
+			rec.updatedAt = now;
+			count++;
+		}
+	}
+	if (count === 0) throw Error("No matching delegation tasks found");
+	return count;
+}
+
 export function reconcileInterruptedDelegations(
 	records: DelegationRecord[],
 ): number {
@@ -388,15 +456,31 @@ export function reconcileInterruptedDelegations(
 export interface DelegationConflict {
 	taskIds: [string, string];
 	roles: [SpecialistRole, SpecialistRole];
+	topic: string;
 	reason: string;
+	evidenceA: string[];
+	evidenceB: string[];
+	severity: "high" | "medium";
+	resolved: boolean;
 }
 
 const negationWords =
-	/\b(not|no|never|avoid|reject|unsafe|incorrect|invalid|do not|don't|shouldn't|cannot)\b/i;
+	/\b(not|no|never|avoid|reject|unsafe|incorrect|invalid|do not|don't|shouldn't|cannot|instead of|breaks|regress)\b/i;
+
+function extractFileStems(items: string[]): Set<string> {
+	const stems = new Set<string>();
+	for (const item of items) {
+		const matches = item.match(/[\w./-]+\.[a-z0-9]{1,8}(?::\d+)?/gi) ?? [];
+		for (const m of matches) {
+			stems.add(normalizeScope(m.replace(/:\d+$/, "")));
+		}
+	}
+	return stems;
+}
 
 /**
- * Detect potential conflicts across completed worker recommendations/findings
- * so the parent agent reconciles them explicitly.
+ * Evidence-based conflict detection across completed worker findings, scopes,
+ * and recommendations. Preserves disagreements until explicitly reconciled.
  */
 export function detectConflicts(
 	records: DelegationRecord[],
@@ -410,12 +494,16 @@ export function detectConflicts(
 			const b = completed[j];
 			if (!a?.result || !b?.result) continue;
 
-			const textA = [...a.result.recommendations, ...a.result.findings].join(
-				" ",
-			);
-			const textB = [...b.result.recommendations, ...b.result.findings].join(
-				" ",
-			);
+			const textA = [
+				a.result.summary,
+				...a.result.recommendations,
+				...a.result.findings,
+			].join(" ");
+			const textB = [
+				b.result.summary,
+				...b.result.recommendations,
+				...b.result.findings,
+			].join(" ");
 			const wordsA = new Set(
 				textA
 					.toLowerCase()
@@ -428,12 +516,16 @@ export function detectConflicts(
 					.split(/[^a-z0-9_]+/)
 					.filter((w) => w.length >= 4),
 			);
-			let overlap = 0;
-			for (const w of wordsA) if (wordsB.has(w)) overlap++;
+			const sharedTerms: string[] = [];
+			for (const w of wordsA) if (wordsB.has(w)) sharedTerms.push(w);
 
-			// Heuristic: shared topic with opposing polarity, or Reviewer/Security flagging risks against Implementer/Architect
+			const filesA = extractFileStems([...a.task.scope, ...a.result.evidence]);
+			const filesB = extractFileStems([...b.task.scope, ...b.result.evidence]);
+			const sharedFiles = [...filesA].filter((f) => filesB.has(f));
+
 			const polarityMismatch =
-				overlap >= 2 && negationWords.test(textA) !== negationWords.test(textB);
+				(sharedTerms.length >= 2 || sharedFiles.length >= 1) &&
+				negationWords.test(textA) !== negationWords.test(textB);
 			const reviewRisk =
 				(a.task.role === "Reviewer" || a.task.role === "Security") &&
 				a.result.risks.length > 0 &&
@@ -444,17 +536,78 @@ export function detectConflicts(
 				(a.task.role === "Architect" || a.task.role === "Implementer");
 
 			if (polarityMismatch || reviewRisk || reverseReviewRisk) {
+				const resolved = Boolean(a.conflictResolved && b.conflictResolved);
+				const topic = sharedFiles.length
+					? sharedFiles.slice(0, 2).join(", ")
+					: sharedTerms.slice(0, 3).join(", ") || "overlapping scope";
+				const isSecurityOrHigh =
+					a.task.role === "Security" ||
+					b.task.role === "Security" ||
+					polarityMismatch;
 				conflicts.push({
 					taskIds: [a.task.id, b.task.id],
 					roles: [a.task.role, b.task.role],
+					topic,
 					reason: polarityMismatch
-						? `${a.task.role} and ${b.task.role} returned opposing conclusions on overlapping topics`
+						? `${a.task.role} and ${b.task.role} returned opposing conclusions on ${topic}`
 						: `${reviewRisk ? a.task.role : b.task.role} raised risks that must be reconciled with ${reviewRisk ? b.task.role : a.task.role}`,
+					evidenceA: a.result.evidence.slice(0, 3),
+					evidenceB: b.result.evidence.slice(0, 3),
+					severity: isSecurityOrHigh ? "high" : "medium",
+					resolved,
 				});
 			}
 		}
 	}
 	return conflicts;
+}
+
+export interface DelegationSynthesis {
+	completed: number;
+	running: number;
+	failed: number;
+	interrupted: number;
+	strongEvidence: number;
+	unresolvedConflicts: number;
+	keyFindings: string[];
+	openRisks: string[];
+	unresolvedQuestions: string[];
+}
+
+export function synthesizeDelegations(
+	records: DelegationRecord[],
+): DelegationSynthesis {
+	const completed = records.filter((r) => r.status === "completed");
+	const conflicts = detectConflicts(records).filter((c) => !c.resolved);
+	return {
+		completed: completed.length,
+		running: records.filter((r) => r.status === "running").length,
+		failed: records.filter((r) => r.status === "failed").length,
+		interrupted: records.filter((r) => r.status === "interrupted").length,
+		strongEvidence: completed.filter(
+			(r) =>
+				(r.result?.evidenceQuality ??
+					(r.result ? assessEvidenceQuality(r.result) : "weak")) === "strong",
+		).length,
+		unresolvedConflicts: conflicts.length,
+		keyFindings: completed
+			.flatMap((r) =>
+				(r.result?.findings ?? []).map(
+					(f) => `[${r.task.role}] ${f.slice(0, 120)}`,
+				),
+			)
+			.slice(-6),
+		openRisks: completed
+			.flatMap((r) =>
+				(r.result?.risks ?? []).map(
+					(rk) => `[${r.task.role}] ${rk.slice(0, 120)}`,
+				),
+			)
+			.slice(-5),
+		unresolvedQuestions: completed
+			.flatMap((r) => r.result?.unresolvedQuestions ?? [])
+			.slice(-4),
+	};
 }
 
 export function buildNativeDelegationPrompt(
@@ -479,7 +632,7 @@ export function buildNativeDelegationPrompt(
 		...(assignment.successCriteria.length
 			? [`Success criteria: ${assignment.successCriteria.join("; ")}`]
 			: []),
-		"Return concise structured findings, concrete file/test evidence, risks, and unresolved questions.",
+		"Return concise structured findings, concrete file/test evidence, confidence (0-1), risks, and unresolved questions.",
 	];
 	if (nativeToolName) {
 		lines.unshift(`Delegate via native OpenCode tool \`${nativeToolName}\`:`);

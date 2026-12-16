@@ -1,17 +1,14 @@
 import type { Context } from "@opencode/plugin/tui/plugin";
 import type { JSX } from "@opentui/solid";
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
-
-export interface PanelInput {
-	readonly name: string;
-	readonly sessionID: string;
-	readonly width: number;
-	readonly presentation: "panel" | "fullscreen";
-	readonly focused: boolean;
-	readonly focus: () => void;
-	readonly close: () => void;
-	readonly toggleFullscreen: () => void;
-}
+import {
+	confirmAndRun,
+	showDecisionDetailDialog,
+	showDelegationDetailDialog,
+	showHypothesisDetailDialog,
+	showMemoryDetailDialog,
+	showMilestoneDetailDialog,
+} from "./dialogs.js";
 import type { Inspection } from "./rpc.js";
 import type { PanelTab, TuiStore } from "./tui-state.js";
 import {
@@ -27,7 +24,19 @@ import {
 	toneGlyph,
 } from "./tui-theme.js";
 
+export interface PanelInput {
+	readonly name: string;
+	readonly sessionID: string;
+	readonly width: number;
+	readonly presentation: "panel" | "fullscreen";
+	readonly focused: boolean;
+	readonly focus: () => void;
+	readonly close: () => void;
+	readonly toggleFullscreen: () => void;
+}
+
 const PANEL_TABS: readonly { id: PanelTab; label: string }[] = [
+	{ id: "overview", label: "Overview" },
 	{ id: "plan", label: "Plan" },
 	{ id: "brain", label: "Brain" },
 	{ id: "specialists", label: "Specialists" },
@@ -46,6 +55,30 @@ const COGNITIVE_PHASES = [
 	"consolidating",
 ] as const;
 
+const BRAIN_CATEGORIES = [
+	"all",
+	"decision",
+	"architecture",
+	"known_issue",
+	"lesson",
+	"constraint",
+	"testing",
+] as const;
+
+function formatDuration(ms?: number): string {
+	if (ms === undefined || !Number.isFinite(ms)) return "Unavailable";
+	const secs = Math.floor(ms / 1000);
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	if (mins < 60) return `${mins}m ${secs % 60}s`;
+	return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+}
+
+function formatTime(at: number): string {
+	const d = new Date(at);
+	return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+}
+
 export function sessionPanel(
 	ctx: Context,
 	input: PanelInput,
@@ -57,6 +90,8 @@ export function sessionPanel(
 	const [refreshFn, setRefreshFn] = createSignal<() => Promise<void>>(
 		async () => {},
 	);
+	const [brainCategory, setBrainCategory] = createSignal<string>("all");
+	const [brainQuery, setBrainQuery] = createSignal<string>("");
 
 	const location = createMemo(
 		() =>
@@ -87,6 +122,14 @@ export function sessionPanel(
 		const busy = store.busyAction();
 		const width = Math.max(24, (input.width || 48) - 4);
 		const run = (cmd: string) => void store.runAction(input.sessionID, cmd);
+		const confirmStop = () =>
+			void confirmAndRun(ctx, store, input.sessionID, {
+				title: "Cancel Active Objective?",
+				message:
+					"Stop and cancel the current OCPT objective? Checkpoints will remain in history.",
+				command: "stop",
+				confirmLabel: "Cancel Task",
+			});
 
 		return (
 			<box
@@ -172,18 +215,43 @@ export function sessionPanel(
 				<scrollbox flexGrow={1} width="100%">
 					{!data ? (
 						<text fg={palette.muted}>Loading OCPT session state…</text>
-					) : tab === "plan" ? (
-						<PlanTab
+					) : tab === "overview" ? (
+						<OverviewTab
 							data={data}
 							palette={palette}
 							busy={busy}
 							width={width}
 							run={run}
+							confirmStop={confirmStop}
+							onSwitchTab={(next) => store.setPanelTab(next)}
+						/>
+					) : tab === "plan" ? (
+						<PlanTab
+							ctx={ctx}
+							data={data}
+							palette={palette}
+							busy={busy}
+							width={width}
+							run={run}
+							confirmStop={confirmStop}
 						/>
 					) : tab === "brain" ? (
-						<BrainTab data={data} palette={palette} busy={busy} run={run} />
+						<BrainTab
+							ctx={ctx}
+							store={store}
+							sessionID={input.sessionID}
+							data={data}
+							palette={palette}
+							busy={busy}
+							run={run}
+							category={brainCategory()}
+							setCategory={setBrainCategory}
+							query={brainQuery()}
+							setQuery={setBrainQuery}
+						/>
 					) : tab === "specialists" ? (
 						<SpecialistsTab
+							ctx={ctx}
 							data={data}
 							palette={palette}
 							busy={busy}
@@ -200,12 +268,205 @@ export function sessionPanel(
 	}) as unknown as JSX.Element;
 }
 
-function PlanTab(props: {
+function OverviewTab(props: {
 	data: Inspection;
 	palette: Palette;
 	busy: string | null;
 	width: number;
 	run: (cmd: string) => void;
+	confirmStop: () => void;
+	onSwitchTab: (tab: PanelTab) => void;
+}): JSX.Element {
+	const t = props.data.task;
+	const cog = props.data.cognitive;
+	if (!t) {
+		return (
+			<box flexDirection="column" gap={1} paddingTop={1}>
+				<text fg={props.palette.text}>
+					<b>No active objective in this session</b>
+				</text>
+				<text fg={props.palette.muted} wrapMode="word">
+					Start persistent work with /ocpt start &lt;objective&gt;, import a
+					spec with /ocpt start @SPEC.md, or open the Command Palette.
+				</text>
+				{props.data.brain.total > 0 && (
+					<ActionChip
+						label={`[Explore Project Brain (${props.data.brain.total} memories)]`}
+						palette={props.palette}
+						tone="info"
+						onClick={() => props.onSwitchTab("brain")}
+					/>
+				)}
+			</box>
+		);
+	}
+	const accent = props.palette.feedback[t.tone].fg;
+	const barWidth = Math.max(10, Math.min(20, props.width - 20));
+	const pct = t.steps > 0 ? Math.round((t.done / t.steps) * 100) : 0;
+	const activeSpecCount = props.data.specialists.items.filter(
+		(s) => s.state === "active",
+	).length;
+	const unresolvedConflicts = props.data.conflicts.filter((c) => !c.resolved);
+
+	return (
+		<box flexDirection="column" gap={1} width="100%">
+			<box
+				flexDirection="column"
+				border={["left"]}
+				borderStyle="heavy"
+				borderColor={accent}
+				backgroundColor={props.palette.surfaceHigh}
+				paddingLeft={1}
+				paddingRight={1}
+			>
+				<text fg={props.palette.text} wrapMode="word">
+					<b>{t.objective}</b>
+				</text>
+				<text fg={props.palette.muted} wrapMode="none" truncate>
+					{[
+						t.mode,
+						`Cycle ${t.cycle}/${t.limit}`,
+						cog ? `Phase: ${cog.phase}` : t.phase,
+						cog ? `Complexity: ${cog.complexity}` : "",
+					]
+						.filter(Boolean)
+						.join(" · ")}
+				</text>
+				<text fg={accent} wrapMode="none">
+					{`Progress  ${meter(t.done, Math.max(1, t.steps), barWidth)}  ${t.steps > 0 ? `${pct}% (${t.done}/${t.steps})` : "No plan"}`}
+				</text>
+				<text
+					fg={
+						t.staleCriteria > 0
+							? props.palette.feedback.warning.fg
+							: t.verified === t.criteria
+								? props.palette.feedback.success.fg
+								: props.palette.muted
+					}
+					wrapMode="none"
+				>
+					{`Checks    ${meter(t.verified, t.criteria, barWidth)}  ${t.verified}/${t.criteria}${t.staleCriteria > 0 ? ` (${t.staleCriteria} stale)` : ""}`}
+				</text>
+			</box>
+
+			{/* Next Action */}
+			{Boolean(t.nextAction) && (
+				<box flexDirection="column">
+					<text fg={props.palette.text}>
+						<b>Next Action</b>
+					</text>
+					<text fg={accent} wrapMode="word">
+						{`▶ ${t.nextAction}`}
+					</text>
+				</box>
+			)}
+
+			{/* Quick Controls */}
+			<box flexDirection="row" gap={1} flexWrap="wrap">
+				{t.canPause && (
+					<ActionChip
+						label={props.busy === "pause" ? "[Pausing…]" : "[Pause]"}
+						palette={props.palette}
+						tone="warning"
+						disabled={Boolean(props.busy)}
+						onClick={() => props.run("pause")}
+					/>
+				)}
+				{t.canResume && (
+					<ActionChip
+						label={props.busy === "resume" ? "[Resuming…]" : "[Resume]"}
+						palette={props.palette}
+						tone="success"
+						disabled={Boolean(props.busy)}
+						onClick={() => props.run("resume")}
+					/>
+				)}
+				{t.canVerify && (
+					<ActionChip
+						label={props.busy === "verify" ? "[Verifying…]" : "[Verify]"}
+						palette={props.palette}
+						tone="info"
+						disabled={Boolean(props.busy)}
+						onClick={() => props.run("verify")}
+					/>
+				)}
+				{t.canStop && (
+					<ActionChip
+						label="[Stop]"
+						palette={props.palette}
+						tone="error"
+						disabled={Boolean(props.busy)}
+						onClick={() => props.confirmStop()}
+					/>
+				)}
+			</box>
+
+			{/* Cognitive & Specialists Snapshot */}
+			<box flexDirection="row" gap={2} flexWrap="wrap">
+				<ActionChip
+					label={`Brain: ${cog ? `${cog.hypotheses.length} hyp · ${cog.openQuestions.length} ? · ${cog.risks.length} risk` : "off"} · ${props.data.brain.total} mem`}
+					palette={props.palette}
+					onClick={() => props.onSwitchTab("brain")}
+				/>
+				<ActionChip
+					label={`Specialists: ${activeSpecCount} active · ${props.data.delegations.length} workers${unresolvedConflicts.length ? ` · ${unresolvedConflicts.length} conflict` : ""}`}
+					palette={props.palette}
+					tone={unresolvedConflicts.length ? "warning" : undefined}
+					onClick={() => props.onSwitchTab("specialists")}
+				/>
+			</box>
+
+			{/* Diagnostics & Blockers */}
+			{props.data.diagnostics.length > 0 && (
+				<box flexDirection="column">
+					<text fg={props.palette.feedback.warning.fg}>
+						<b>Active Diagnostics</b>
+					</text>
+					{props.data.diagnostics.slice(0, 3).map((d) => (
+						<text
+							fg={
+								d.severity === "warning"
+									? props.palette.feedback.warning.fg
+									: props.palette.muted
+							}
+							wrapMode="word"
+						>
+							{`${d.severity === "warning" ? "▲" : "·"} ${d.message} → ${d.recommendation}`}
+						</text>
+					))}
+				</box>
+			)}
+
+			{t.blockers.length > 0 && (
+				<box
+					flexDirection="column"
+					border={["left"]}
+					borderStyle="single"
+					borderColor={props.palette.feedback.error.fg}
+					paddingLeft={1}
+				>
+					<text fg={props.palette.feedback.error.fg}>
+						<b>Blockers</b>
+					</text>
+					{t.blockers.map((b) => (
+						<text fg={props.palette.text} wrapMode="word">
+							{`▲ ${b}`}
+						</text>
+					))}
+				</box>
+			)}
+		</box>
+	);
+}
+
+function PlanTab(props: {
+	ctx: Context;
+	data: Inspection;
+	palette: Palette;
+	busy: string | null;
+	width: number;
+	run: (cmd: string) => void;
+	confirmStop: () => void;
 }): JSX.Element {
 	const t = props.data.task;
 	if (!t) {
@@ -302,7 +563,7 @@ function PlanTab(props: {
 						palette={props.palette}
 						tone="error"
 						disabled={Boolean(props.busy)}
-						onClick={() => props.run("stop")}
+						onClick={() => props.confirmStop()}
 					/>
 				)}
 				{(["deep", "balanced", "maximum"] as const).map((m) => (
@@ -316,7 +577,7 @@ function PlanTab(props: {
 				))}
 			</box>
 
-			{/* Plan Milestones */}
+			{/* Plan Milestones (click to inspect!) */}
 			<box flexDirection="column" width="100%">
 				<text fg={accent} wrapMode="none">
 					<b>{`Plan  ${meter(t.done, t.steps, barWidth)}  ${t.done}/${t.steps}`}</b>
@@ -324,21 +585,25 @@ function PlanTab(props: {
 				{t.plan.length ? (
 					t.plan.map((step) => {
 						const icon = step.done ? "✓" : step.ready ? "▶" : "○";
-						const fg = step.done
-							? props.palette.feedback.success.fg
-							: step.ready
-								? accent
-								: props.palette.muted;
 						const risk =
 							step.risk === "high"
 								? " [high]"
 								: step.risk === "medium"
 									? " [med]"
 									: "";
+						const deps =
+							step.depends.length > 0
+								? ` (after ${step.depends.map((d) => `#${d + 1}`).join(",")})`
+								: "";
 						return (
-							<text fg={fg} wrapMode="word">
-								{`${icon} ${step.index + 1}. ${step.label}${risk}`}
-							</text>
+							<ActionChip
+								label={`${icon} ${step.index + 1}. ${step.label}${risk}${deps}`}
+								palette={props.palette}
+								tone={step.done ? "success" : step.ready ? t.tone : undefined}
+								onClick={() =>
+									showMilestoneDetailDialog(props.ctx, step, t.plan)
+								}
+							/>
 						);
 					})
 				) : (
@@ -346,39 +611,62 @@ function PlanTab(props: {
 				)}
 			</box>
 
+			{/* Plan Revision History */}
+			{t.planHistory.length > 0 && (
+				<box flexDirection="column" width="100%">
+					<text fg={props.palette.muted}>
+						<b>Plan Revisions</b>
+					</text>
+					{t.planHistory.slice(-4).map((rev) => (
+						<text fg={props.palette.faint} wrapMode="word">
+							{`· ${formatTime(rev.at)} (${rev.steps} steps): ${rev.reason}`}
+						</text>
+					))}
+				</box>
+			)}
+
 			{/* Verification Criteria */}
 			<box flexDirection="column" width="100%">
 				<text
 					fg={
-						t.verified === t.criteria
-							? props.palette.feedback.success.fg
-							: props.palette.text
+						t.staleCriteria > 0
+							? props.palette.feedback.warning.fg
+							: t.verified === t.criteria
+								? props.palette.feedback.success.fg
+								: props.palette.text
 					}
 					wrapMode="none"
 				>
 					<b>
-						{`Checks  ${meter(t.verified, t.criteria, barWidth)}  ${t.verified}/${t.criteria}`}
+						{`Checks  ${meter(t.verified, t.criteria, barWidth)}  ${t.verified}/${t.criteria}${t.staleCriteria > 0 ? ` · ${t.staleCriteria} stale` : ""}`}
 					</b>
 				</text>
-				{t.criteriaList.map((c) => (
-					<box flexDirection="column">
-						<text
-							fg={
-								c.verified
-									? props.palette.feedback.success.fg
-									: props.palette.muted
-							}
-							wrapMode="word"
-						>
-							{`${c.verified ? "✓" : "○"} [${c.index}] ${c.label}`}
-						</text>
-						{Boolean(c.summary) && (
-							<text fg={props.palette.faint} wrapMode="word">
-								{`    ${c.summary}`}
+				{t.criteriaList.map((c) => {
+					const isStale = c.status === "stale";
+					const icon = c.verified ? "✓" : isStale ? "▲" : "○";
+					const fg = c.verified
+						? props.palette.feedback.success.fg
+						: isStale
+							? props.palette.feedback.warning.fg
+							: props.palette.muted;
+					return (
+						<box flexDirection="column">
+							<text fg={fg} wrapMode="word">
+								{`${icon} [${c.index}] ${c.label}${c.receiptCheck ? ` (${c.receiptCheck})` : ""}${isStale ? " [STALE]" : ""}`}
 							</text>
-						)}
-					</box>
-				))}
+							{Boolean(c.staleReason) && (
+								<text fg={props.palette.feedback.warning.fg} wrapMode="word">
+									{`    ▲ ${c.staleReason}`}
+								</text>
+							)}
+							{Boolean(c.summary) && (
+								<text fg={props.palette.faint} wrapMode="word">
+									{`    ${c.summary}`}
+								</text>
+							)}
+						</box>
+					);
+				})}
 			</box>
 
 			{/* Blockers */}
@@ -428,7 +716,6 @@ function PlanTab(props: {
 				</box>
 			)}
 
-			{/* Footer Meta */}
 			<text fg={props.palette.faint} wrapMode="none" truncate>
 				{`Task ${t.id.slice(0, 8)} · ${t.checkpointCount} checkpoints${t.lastCheckpoint ? ` · ${t.lastCheckpoint}` : ""}`}
 			</text>
@@ -437,18 +724,48 @@ function PlanTab(props: {
 }
 
 function BrainTab(props: {
+	ctx: Context;
+	store: TuiStore;
+	sessionID: string;
 	data: Inspection;
 	palette: Palette;
 	busy: string | null;
 	run: (cmd: string) => void;
+	category: string;
+	setCategory: (c: string) => void;
+	query: string;
+	setQuery: (q: string) => void;
 }): JSX.Element {
 	const cog = props.data.cognitive;
 	const brain = props.data.brain;
 	const cTone = complexityTone(cog?.complexity);
 
+	const qLower = props.query.toLowerCase().trim();
+	const filteredMemories = brain.recent.filter((m) => {
+		if (props.category !== "all" && m.category !== props.category) return false;
+		if (!qLower) return true;
+		return (
+			m.title.toLowerCase().includes(qLower) ||
+			m.content.toLowerCase().includes(qLower) ||
+			m.tags.some((tg) => tg.toLowerCase().includes(qLower)) ||
+			m.files.some((f) => f.toLowerCase().includes(qLower))
+		);
+	});
+
+	const promptSearch = async () => {
+		if (!props.ctx.ui?.dialog?.prompt) return;
+		const val = await props.ctx.ui.dialog.prompt({
+			title: "Search Project Brain",
+			description: "Filter workspace memories by keyword, file path, or tag.",
+			placeholder: "e.g. auth, sqlite, retry",
+			value: props.query,
+		});
+		if (val !== undefined) props.setQuery(val.trim());
+	};
+
 	return (
 		<box flexDirection="column" gap={1} width="100%">
-			{/* Cognitive State */}
+			{/* Cognitive Working Memory */}
 			<box flexDirection="column" width="100%">
 				<box flexDirection="row" justifyContent="space-between">
 					<text fg={props.palette.text}>
@@ -497,22 +814,42 @@ function BrainTab(props: {
 						{cog.hypotheses.length > 0 && (
 							<box flexDirection="column" marginTop={1}>
 								<text fg={props.palette.text}>
-									<b>Hypotheses</b>
+									<b>Hypotheses (click to inspect)</b>
 								</text>
 								{cog.hypotheses.map((h) => {
 									const pct = Math.round(h.confidence * 100);
-									const hFg =
+									const hTone =
 										h.status === "confirmed"
-											? props.palette.feedback.success.fg
+											? "success"
 											: h.status === "rejected"
-												? props.palette.feedback.error.fg
-												: props.palette.text;
+												? "error"
+												: h.status === "challenged"
+													? "warning"
+													: undefined;
 									return (
-										<text fg={hFg} wrapMode="word">
-											{`${bar(pct, 100, 6)} ${String(pct).padStart(3)}% [${h.status}] ${h.claim}`}
-										</text>
+										<ActionChip
+											label={`${bar(pct, 100, 6)} ${String(pct).padStart(3)}% [${h.status}] ${h.claim}`}
+											palette={props.palette}
+											tone={hTone}
+											onClick={() => showHypothesisDetailDialog(props.ctx, h)}
+										/>
 									);
 								})}
+							</box>
+						)}
+						{cog.decisions.length > 0 && (
+							<box flexDirection="column" marginTop={1}>
+								<text fg={props.palette.text}>
+									<b>Structured Decisions (click to inspect)</b>
+								</text>
+								{cog.decisions.map((d) => (
+									<ActionChip
+										label={`${d.status === "superseded" ? "✕" : "◆"} ${d.id} [${d.status}] ${d.choice}`}
+										palette={props.palette}
+										tone={d.status === "active" ? "info" : "warning"}
+										onClick={() => showDecisionDetailDialog(props.ctx, d)}
+									/>
+								))}
 							</box>
 						)}
 						{cog.openQuestions.length > 0 && (
@@ -547,11 +884,52 @@ function BrainTab(props: {
 				)}
 			</box>
 
-			{/* Workspace Project Brain */}
+			{/* Workspace Project Brain Explorer */}
 			<box flexDirection="column" width="100%">
-				<text fg={props.palette.text}>
-					<b>{`Project Brain  ${brain.total}/${brain.limit} memories`}</b>
-				</text>
+				<box flexDirection="row" justifyContent="space-between">
+					<text fg={props.palette.text}>
+						<b>{`Project Brain  ${brain.total}/${brain.limit} memories`}</b>
+					</text>
+					<box flexDirection="row" gap={1}>
+						<ActionChip
+							label={props.query ? `[Filter: ${props.query}]` : "[Search…]"}
+							palette={props.palette}
+							tone={props.query ? "info" : undefined}
+							onClick={() => void promptSearch()}
+						/>
+						{Boolean(props.query) && (
+							<ActionChip
+								label="[Clear]"
+								palette={props.palette}
+								onClick={() => props.setQuery("")}
+							/>
+						)}
+						<ActionChip
+							label={
+								brain.pruneCount > 0
+									? `[Prune (${brain.pruneCount})]`
+									: "[Prune]"
+							}
+							palette={props.palette}
+							tone={brain.pruneCount > 0 ? "warning" : undefined}
+							disabled={Boolean(props.busy)}
+							onClick={() => props.run("memory prune")}
+						/>
+					</box>
+				</box>
+
+				{/* Category Filter Strip */}
+				<box flexDirection="row" gap={1} flexWrap="wrap">
+					{BRAIN_CATEGORIES.map((cat) => (
+						<ActionChip
+							label={cat === "all" ? "All" : cat}
+							palette={props.palette}
+							active={props.category === cat}
+							onClick={() => props.setCategory(cat)}
+						/>
+					))}
+				</box>
+
 				{brain.total > 0 ? (
 					<box flexDirection="column">
 						<text fg={props.palette.muted} wrapMode="word">
@@ -559,19 +937,54 @@ function BrainTab(props: {
 								.map(([k, v]) => `${k}: ${v}`)
 								.join(" · ")}
 						</text>
-						{brain.recent.map((m) => {
-							const mFg =
-								m.status === "verified"
-									? props.palette.feedback.success.fg
-									: m.status === "stale"
-										? props.palette.feedback.warning.fg
-										: props.palette.text;
-							return (
-								<text fg={mFg} wrapMode="word">
-									{`${m.status === "verified" ? "✓" : m.status === "stale" ? "▲" : "◇"} [${m.category}] ${m.title} (${Math.round(m.confidence * 100)}%)`}
-								</text>
-							);
-						})}
+						{filteredMemories.length > 0 ? (
+							filteredMemories.map((m) => {
+								const mTone =
+									m.status === "verified"
+										? "success"
+										: m.status === "stale" || m.status === "disputed"
+											? "warning"
+											: m.status === "rejected"
+												? "error"
+												: undefined;
+								const glyph =
+									m.outcome === "rejected"
+										? "✕"
+										: m.status === "verified"
+											? "✓"
+											: m.status === "stale" || m.status === "disputed"
+												? "▲"
+												: "◇";
+								const flag =
+									m.status === "disputed"
+										? " [DISPUTED]"
+										: m.status === "stale"
+											? " [STALE]"
+											: m.outcome === "rejected"
+												? " [REJECTED APPROACH]"
+												: "";
+								return (
+									<ActionChip
+										label={`${glyph} [${m.category}] ${m.title} (${Math.round(m.confidence * 100)}%)${flag}`}
+										palette={props.palette}
+										tone={mTone}
+										onClick={() =>
+											showMemoryDetailDialog(
+												props.ctx,
+												props.store,
+												props.sessionID,
+												m,
+												brain.recent,
+											)
+										}
+									/>
+								);
+							})
+						) : (
+							<text fg={props.palette.faint}>
+								No memories match the active filter.
+							</text>
+						)}
 					</box>
 				) : (
 					<text fg={props.palette.faint}>
@@ -585,12 +998,15 @@ function BrainTab(props: {
 }
 
 function SpecialistsTab(props: {
+	ctx: Context;
 	data: Inspection;
 	palette: Palette;
 	busy: string | null;
 	run: (cmd: string) => void;
 }): JSX.Element {
 	const specs = props.data.specialists;
+	const unresolvedConflicts = props.data.conflicts.filter((c) => !c.resolved);
+
 	return (
 		<box flexDirection="column" gap={1} width="100%">
 			<box flexDirection="row" justifyContent="space-between">
@@ -641,22 +1057,58 @@ function SpecialistsTab(props: {
 				})}
 			</box>
 
+			{/* Unresolved Specialist Conflicts */}
+			{unresolvedConflicts.length > 0 && (
+				<box
+					flexDirection="column"
+					border={["left"]}
+					borderStyle="heavy"
+					borderColor={props.palette.feedback.warning.fg}
+					paddingLeft={1}
+				>
+					<text fg={props.palette.feedback.warning.fg}>
+						<b>{`Unresolved Conflicts (${unresolvedConflicts.length})`}</b>
+					</text>
+					{unresolvedConflicts.map((c) => (
+						<box flexDirection="column">
+							<text fg={props.palette.text} wrapMode="word">
+								{`▲ ${c.roles.join(" vs ")} (${c.topic}): ${c.reason}`}
+							</text>
+							{c.evidenceA.length > 0 && (
+								<text fg={props.palette.faint} wrapMode="word">
+									{`  ${c.roles[0]}: ${c.evidenceA.join("; ")}`}
+								</text>
+							)}
+							{c.evidenceB.length > 0 && (
+								<text fg={props.palette.faint} wrapMode="word">
+									{`  ${c.roles[1]}: ${c.evidenceB.join("; ")}`}
+								</text>
+							)}
+						</box>
+					))}
+				</box>
+			)}
+
 			{props.data.delegations.length > 0 && (
 				<box flexDirection="column" width="100%">
 					<text fg={props.palette.text}>
-						<b>Delegated Workers</b>
+						<b>Delegated Workers (click to inspect)</b>
 					</text>
 					{props.data.delegations.map((d) => {
-						const dFg =
+						const dTone =
 							d.status === "completed"
-								? props.palette.feedback.success.fg
+								? "success"
 								: d.status === "failed" || d.status === "interrupted"
-									? props.palette.feedback.error.fg
-									: props.palette.feedback.info.fg;
+									? "error"
+									: "info";
+						const eq = d.evidenceQuality ? ` · ev:${d.evidenceQuality}` : "";
 						return (
-							<text fg={dFg} wrapMode="word">
-								{`${d.status === "running" ? "●" : d.status === "completed" ? "✓" : "○"} ${d.role} [${d.status}] ${d.goal}`}
-							</text>
+							<ActionChip
+								label={`${d.status === "running" ? "●" : d.status === "completed" ? "✓" : "○"} ${d.role} [${d.status}${eq}] ${d.summary ?? d.goal}`}
+								palette={props.palette}
+								tone={dTone}
+								onClick={() => showDelegationDetailDialog(props.ctx, d)}
+							/>
 						);
 					})}
 				</box>
@@ -715,11 +1167,11 @@ function TelemetryTab(props: {
 						<text fg={props.palette.muted} wrapMode="word">
 							{`Cache read ${formatCount(tm.read)} · Cache write ${formatCount(tm.write)}`}
 						</text>
-						{tm.cost !== undefined && (
-							<text fg={props.palette.text}>
-								{`Cost $${tm.cost.toFixed(5)} (${tm.priced}/${tm.steps} priced)`}
-							</text>
-						)}
+						<text fg={props.palette.text}>
+							{tm.cost !== undefined
+								? `Cost $${tm.cost.toFixed(5)} (${tm.priced}/${tm.steps} priced)`
+								: "Cost: Unavailable (provider pricing not reported)"}
+						</text>
 						{Boolean(tm.budget) && (
 							<text fg={props.palette.feedback.info.fg}>
 								{`Budget: ${tm.budget}`}
@@ -729,6 +1181,18 @@ function TelemetryTab(props: {
 				) : (
 					<text fg={props.palette.faint}>No objective model steps yet.</text>
 				)}
+			</box>
+
+			<box flexDirection="column">
+				<text fg={props.palette.text}>
+					<b>Execution & Verification Counters</b>
+				</text>
+				<text fg={props.palette.muted} wrapMode="word">
+					{`Continuations ${tm.continuations} · Delegations ${tm.delegationCount} · Duration ${formatDuration(tm.durationMs)}`}
+				</text>
+				<text fg={props.palette.muted} wrapMode="word">
+					{`Verified checks ${tm.verifiedCount} · Stale checks ${tm.staleCount}`}
+				</text>
 			</box>
 
 			<box flexDirection="column">
@@ -764,55 +1228,83 @@ function HistoryTab(props: {
 	busy: string | null;
 	run: (cmd: string) => void;
 }): JSX.Element {
+	const events = props.data.task?.events ?? [];
 	const items = props.data.history;
-	if (!items.length) {
-		return (
-			<box flexDirection="column" paddingTop={1}>
-				<text fg={props.palette.faint}>
-					No saved objectives in this workspace.
-				</text>
-			</box>
-		);
-	}
+
 	return (
 		<box flexDirection="column" gap={1} width="100%">
+			{events.length > 0 && (
+				<box flexDirection="column" width="100%">
+					<text fg={props.palette.text}>
+						<b>Session Event Timeline</b>
+					</text>
+					{events.slice(0, 14).map((ev) => {
+						const fg =
+							ev.kind.includes("failed") ||
+							ev.kind.includes("rejected") ||
+							ev.kind.includes("blocked")
+								? props.palette.feedback.error.fg
+								: ev.kind.includes("stale") ||
+										ev.kind.includes("paused") ||
+										ev.kind.includes("adapt")
+									? props.palette.feedback.warning.fg
+									: ev.kind.includes("passed") ||
+											ev.kind.includes("completed") ||
+											ev.kind.includes("done")
+										? props.palette.feedback.success.fg
+										: props.palette.muted;
+						return (
+							<text fg={fg} wrapMode="word">
+								{`${formatTime(ev.at)}  [${ev.kind}] ${ev.detail}`}
+							</text>
+						);
+					})}
+				</box>
+			)}
+
 			<text fg={props.palette.text}>
 				<b>Recent Workspace Objectives</b>
 			</text>
-			{items.map((item) => {
-				const fg = props.palette.feedback[item.tone].fg;
-				const glyph = toneGlyph(item.tone, item.label);
-				return (
-					<box
-						flexDirection="column"
-						border={["left"]}
-						borderStyle="single"
-						borderColor={fg}
-						paddingLeft={1}
-					>
-						<box flexDirection="row" justifyContent="space-between">
-							<text fg={fg} wrapMode="none">
-								{`${glyph} ${item.label} · ${item.mode}${item.currentSession ? " · this session" : ""}`}
+			{items.length ? (
+				items.map((item) => {
+					const fg = props.palette.feedback[item.tone].fg;
+					const glyph = toneGlyph(item.tone, item.label);
+					return (
+						<box
+							flexDirection="column"
+							border={["left"]}
+							borderStyle="single"
+							borderColor={fg}
+							paddingLeft={1}
+						>
+							<box flexDirection="row" justifyContent="space-between">
+								<text fg={fg} wrapMode="none">
+									{`${glyph} ${item.label} · ${item.mode}${item.currentSession ? " · this session" : ""}`}
+								</text>
+								{item.resumable && (
+									<ActionChip
+										label="[Resume]"
+										palette={props.palette}
+										tone="success"
+										disabled={Boolean(props.busy)}
+										onClick={() => props.run(`resume ${item.id}`)}
+									/>
+								)}
+							</box>
+							<text fg={props.palette.text} wrapMode="word">
+								{item.objective}
 							</text>
-							{item.resumable && (
-								<ActionChip
-									label="[Resume]"
-									palette={props.palette}
-									tone="success"
-									disabled={Boolean(props.busy)}
-									onClick={() => props.run(`resume ${item.id}`)}
-								/>
-							)}
+							<text fg={props.palette.faint} wrapMode="none">
+								{`${item.id.slice(0, 8)} · Steps ${item.done}/${item.steps} · Checks ${item.verified}/${item.criteria}`}
+							</text>
 						</box>
-						<text fg={props.palette.text} wrapMode="word">
-							{item.objective}
-						</text>
-						<text fg={props.palette.faint} wrapMode="none">
-							{`${item.id.slice(0, 8)} · Steps ${item.done}/${item.steps} · Checks ${item.verified}/${item.criteria}`}
-						</text>
-					</box>
-				);
-			})}
+					);
+				})
+			) : (
+				<text fg={props.palette.faint}>
+					No saved objectives in this workspace.
+				</text>
+			)}
 		</box>
 	);
 }

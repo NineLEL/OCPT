@@ -15,13 +15,57 @@ const criterionView = z.strictObject({
 	index: z.number(),
 	label: z.string(),
 	verified: z.boolean(),
+	status: z.enum(["verified", "stale", "pending"]).optional(),
+	staleReason: z.string().optional(),
 	summary: z.string().optional(),
+	receiptTool: z.string().optional(),
+	receiptCheck: z.string().optional(),
+	scope: z.array(z.string()).optional(),
 });
 const hypothesisView = z.strictObject({
 	id: z.string(),
 	status: z.string(),
 	confidence: z.number(),
 	claim: z.string(),
+	evidence: z.array(z.string()).optional(),
+	contradictingEvidence: z.array(z.string()).optional(),
+	rejectionReason: z.string().optional(),
+	nextAction: z.string().optional(),
+});
+const decisionView = z.strictObject({
+	id: z.string(),
+	choice: z.string(),
+	rationale: z.string(),
+	alternatives: z.array(z.string()),
+	consequences: z.array(z.string()),
+	evidence: z.array(z.string()),
+	confidence: z.number(),
+	status: z.string(),
+	supersededBy: z.string().optional(),
+});
+const memoryEvidenceView = z.strictObject({
+	type: z.string(),
+	reference: z.string(),
+	summary: z.string().optional(),
+	provenance: z.string().optional(),
+	observedAt: z.string(),
+});
+const memoryView = z.strictObject({
+	id: z.string(),
+	category: z.string(),
+	status: z.string(),
+	outcome: z.string().optional(),
+	title: z.string(),
+	content: z.string(),
+	confidence: z.number(),
+	tags: z.array(z.string()),
+	files: z.array(z.string()),
+	symbols: z.array(z.string()),
+	evidence: z.array(memoryEvidenceView),
+	relatedIds: z.array(z.string()),
+	contradictsIds: z.array(z.string()),
+	staleReason: z.string().optional(),
+	updatedAt: z.string(),
 });
 const card = z.strictObject({
 	active: z.array(z.string()),
@@ -36,10 +80,12 @@ const card = z.strictObject({
 			steps: z.number(),
 			verified: z.number(),
 			criteria: z.number(),
+			staleCriteria: z.number().optional(),
 			cycle: z.number(),
 			limit: z.number(),
 			focus: z.string(),
 			hint: z.string(),
+			nextAction: z.string().optional(),
 			sections: z.number(),
 			strategy: z.number(),
 			recent: z.number().optional(),
@@ -51,9 +97,13 @@ const card = z.strictObject({
 			thinkingMode: z.string().optional(),
 			hypotheses: z.number().optional(),
 			confirmedHypotheses: z.number().optional(),
+			openQuestions: z.number().optional(),
+			risksCount: z.number().optional(),
 			memories: z.number().optional(),
 			delegations: z.number().optional(),
 			activeWorkers: z.number().optional(),
+			completedWorkers: z.number().optional(),
+			unresolvedConflicts: z.number().optional(),
 			specChanged: z.boolean().optional(),
 			canPause: z.boolean().optional(),
 			canResume: z.boolean().optional(),
@@ -80,10 +130,12 @@ const inspection = z.strictObject({
 			steps: z.number(),
 			verified: z.number(),
 			criteria: z.number(),
+			staleCriteria: z.number(),
 			cycle: z.number(),
 			limit: z.number(),
 			focus: z.string(),
 			hint: z.string(),
+			nextAction: z.string(),
 			waitingReason: z.string().optional(),
 			specKind: z.string().optional(),
 			specSections: z.number(),
@@ -91,6 +143,13 @@ const inspection = z.strictObject({
 			strategyChanges: z.number(),
 			strategyReason: z.string().optional(),
 			strategyLast: z.string().optional(),
+			planHistory: z.array(
+				z.strictObject({
+					at: z.number(),
+					reason: z.string(),
+					steps: z.number(),
+				}),
+			),
 			plan: z.array(planStepView),
 			criteriaList: z.array(criterionView),
 			blockers: z.array(z.string()),
@@ -98,6 +157,13 @@ const inspection = z.strictObject({
 			decisions: z.array(z.string()),
 			checkpointCount: z.number(),
 			lastCheckpoint: z.string().optional(),
+			events: z.array(
+				z.strictObject({
+					at: z.number(),
+					kind: z.string(),
+					detail: z.string(),
+				}),
+			),
 			canPause: z.boolean(),
 			canResume: z.boolean(),
 			canVerify: z.boolean(),
@@ -111,7 +177,15 @@ const inspection = z.strictObject({
 			complexity: z.string(),
 			reason: z.string(),
 			nextAction: z.string(),
+			assumptions: z.array(
+				z.strictObject({
+					id: z.string(),
+					description: z.string(),
+					status: z.string(),
+				}),
+			),
 			hypotheses: z.array(hypothesisView),
+			decisions: z.array(decisionView),
 			openQuestions: z.array(z.string()),
 			risks: z.array(z.string()),
 		})
@@ -122,6 +196,37 @@ const inspection = z.strictObject({
 			role: z.string(),
 			status: z.string(),
 			goal: z.string(),
+			scope: z.array(z.string()),
+			summary: z.string().optional(),
+			confidence: z.number().optional(),
+			evidenceQuality: z.string().optional(),
+			findings: z.array(z.string()),
+			evidence: z.array(z.string()),
+			risks: z.array(z.string()),
+			recommendations: z.array(z.string()),
+			unresolvedQuestions: z.array(z.string()),
+			conflictResolved: z.boolean().optional(),
+		}),
+	),
+	conflicts: z.array(
+		z.strictObject({
+			taskIds: z.tuple([z.string(), z.string()]),
+			roles: z.tuple([z.string(), z.string()]),
+			topic: z.string(),
+			reason: z.string(),
+			evidenceA: z.array(z.string()),
+			evidenceB: z.array(z.string()),
+			severity: z.string(),
+			resolved: z.boolean(),
+		}),
+	),
+	diagnostics: z.array(
+		z.strictObject({
+			kind: z.string(),
+			severity: z.string(),
+			message: z.string(),
+			why: z.string(),
+			recommendation: z.string(),
 		}),
 	),
 	specialists: z.strictObject({
@@ -145,15 +250,8 @@ const inspection = z.strictObject({
 		limit: z.number(),
 		byCategory: z.record(z.string(), z.number()),
 		byStatus: z.record(z.string(), z.number()),
-		recent: z.array(
-			z.strictObject({
-				id: z.string(),
-				category: z.string(),
-				status: z.string(),
-				title: z.string(),
-				confidence: z.number(),
-			}),
-		),
+		pruneCount: z.number(),
+		recent: z.array(memoryView),
 	}),
 	telemetry: z.strictObject({
 		steps: z.number(),
@@ -167,6 +265,11 @@ const inspection = z.strictObject({
 		cacheLow: z.boolean(),
 		sparkline: z.array(z.number().nullable()),
 		budget: z.string().optional(),
+		continuations: z.number(),
+		delegationCount: z.number(),
+		verifiedCount: z.number(),
+		staleCount: z.number(),
+		durationMs: z.number().optional(),
 		sessionCalls: z.number(),
 		failures: z.number(),
 		loops: z.number(),
@@ -206,6 +309,9 @@ const actionOutput = z.strictObject({
 });
 export type Card = z.infer<typeof card>;
 export type Inspection = z.infer<typeof inspection>;
+export type MemoryView = z.infer<typeof memoryView>;
+export type HypothesisView = z.infer<typeof hypothesisView>;
+export type DecisionView = z.infer<typeof decisionView>;
 export type ActionResult = z.infer<typeof actionOutput>;
 export const channel = Rpc.define({
 	id: "ocpt",

@@ -7,6 +7,53 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.6.0] - 2026-12-16
+
+### Highlights
+
+OCPT **0.6.0** deepens persistent cognition, verification precision, specialist synthesis, and Mission Control usability across every layer of the plugin. Project Brain now tracks evidence provenance, detects contradictions without silently merging opposing claims, fingerprints file evidence with SHA-256 content hashes, and consolidates completed tasks idempotently without cross-contaminating unrelated proof receipts. Verification gains impact-aware invalidation so edits to unrelated files do not wipe out independently proven checks, while Mission Control adds an **Overview** tab, interactive detail popups, keyboard tab shortcuts (`1`–`6`), Project Brain search/filtering with confirmed deletion, and a structured session **Event Timeline**.
+
+### What's New
+
+#### Intelligent Project Brain & Idempotent Consolidation
+- **Evidence Provenance & Contradiction Preservation (`src/brain.ts`):** Memory entries now record provenance (`user`, `file`, `symbol`, `test`, `tool`, `specialist`, `inference`), linked `files`/`symbols`, `outcome` (`fact`, `rejected`, `lesson`), `sourceTaskId`, `consolidationKey`, and `contradictsIds`. Inference- or specialist-only observations can no longer self-promote to `verified`, weaker provisional observations never overwrite verified content, and opposing claims are preserved side-by-side as `disputed` until explicitly resolved via `resolveDispute`.
+- **Content-Hash Freshness (`src/brain.ts`):** Fresh file evidence captures a bounded SHA-256 `contentHash` when available. `checkStaleness` compares actual file bytes first (ignoring harmless timestamp touches) and falls back conservatively to modification timestamps for legacy entries, while missing files always invalidate dependent claims with an explicit `staleReason`.
+- **Claim-Matched, Idempotent Experience Consolidation (`src/diagnostics.ts`):** Completing a task now matches test receipts strictly to the specific decision or criterion they support instead of copying every receipt onto every decision. Rejected hypotheses remain explicitly flagged (`outcome: "rejected"`) so future tasks avoid repeating failed paths. Stable `consolidationKey` anchors make repeated consolidation safe across restarts and retries.
+- **Context-Aware Retrieval (`src/brain.ts`, `src/runtime.ts`):** Project Brain retrieval scores objective, description, constraints, active hypotheses, open questions, discoveries, prior failures, files, symbols, category weight, verification status, confidence, and freshness—excluding unrelated memories while surfacing stale or disputed warnings clearly.
+
+#### Cognitive Continuity, Adaptive Planning & Impact-Aware Verification
+- **Hardened Cognitive State & Next-Action Engine (`src/cognitive.ts`, `src/state.ts`):** Hypotheses track `contradictingEvidence`, `rejectionReason`, `nextAction`, and `"challenged"` status, and can never be marked `confirmed` without direct supporting evidence. Structured decisions track `status` (`active`, `superseded`, `needs_review`), `evidence`, `criteria`, and `supersedes` history while staying synchronized with task-level `decisions`. `deriveNextAction` replaces generic placeholders with concrete next steps grounded in blockers, conflicts, active hypotheses, open questions, milestones, or stale checks.
+- **Critical-Path Adaptive Planning (`src/state.ts`):** `ready(task)` prioritizes milestones that unblock downstream work and higher-risk steps first, rejects duplicate milestone labels, bounds endless replan loops (`max 6`), and records `planHistory` for Mission Control.
+- **Impact-Aware Verification Invalidation (`src/observe.ts`, `src/state.ts`):** Targeted checks record their `scope` and tool hooks extract mutated file paths. Edits to provably independent files preserve unrelated scoped evidence, while edits to affected files mark only impacted criteria `stale` (with `staleReason`), and edits to shared manifests/configs or unknown shell commands conservatively invalidate all evidence.
+- **Evidence-Based Specialist Conflict Detection & Resolution (`src/delegation.ts`, `src/runtime.ts`):** Specialists report `confidence` and computed `evidenceQuality` (`strong` / `moderate` / `weak`). High-severity unresolved conflicts block task completion until reconciled via `ocpt action=delegate op="resolve"`.
+- **Structured Self-Correction Diagnostics (`src/diagnostics.ts`):** Every diagnostic now includes `what`, `why`, `evidence`, and `recommendation`, expanding coverage to stalled milestones, repeated replanning, contradictory active decisions, stale/disputed memories, and missing criteria.
+
+#### Mission Control 6-Tab Refinement & Interactive Detail Popups
+- **6 Tabs + Keyboard Navigation (`src/panel.tsx`, `src/tui.ts`):** Added the dedicated **Overview** tab alongside **Plan**, **Brain**, **Specialists**, **Telemetry**, and **History**, with `1`–`6` keyboard shortcuts scoped strictly to when Mission Control is open.
+- **Interactive Detail Popups (`src/dialogs.tsx`):** Click any milestone, Project Brain memory, hypothesis, structured decision, or delegated specialist finding to inspect full evidence, provenance, dependencies, risks, and contradictions in a scrollable modal.
+- **Full Project Brain Explorer & Safe Confirmations (`src/panel.tsx`, `src/dialogs.tsx`):** Filter workspace memories by category or keyword search, run prune checks, and require explicit `ctx.ui.dialog.confirm` confirmation before forgetting a memory or stopping an active objective.
+- **Session Event Timeline & Honest Telemetry (`src/panel.tsx`, `src/presentation.ts`):** History now shows a timestamped timeline of task, cognitive, plan, delegation, and verification events. Telemetry explicitly separates unavailable provider pricing from `$0.00`.
+
+### Improved
+
+- **Cross-Model Evaluation & Migration Coverage (`test/eval.test.mjs`, `test/migration.test.mjs`, `test/sidebar.render.mjs`):** Added deterministic scenario tests covering all 8 evaluation workflows (persistent knowledge precision, rejected hypotheses, interruption recovery, impact-aware invalidation, specialist disagreement/resolution, adaptive planning, idempotent consolidation/contradictions/content-hash staleness, and interactive UI popups/confirmations/narrow widths) plus forward migration tests for legacy task and memory files.
+- **Read-Only UI Guarantee (`src/presentation.ts`, `src/brain.ts`):** Mission Control inspection reads memories via non-mutating `brain.list()` so opening or browsing the Brain tab never mutates `accessCount` or task state.
+
+### Upgrade & Install
+
+- **Target Host:** OpenCode **2.5.1** · Node **22.14+**
+- **From a Git checkout:**
+  ```powershell
+  git pull
+  npm ci --ignore-scripts --no-audit --no-fund
+  npm run build
+  ```
+  Then run `/reload` inside OpenCode.
+- **From the Release tarball:** Download `ocpt-universal-0.6.0.tgz` from this GitHub Release, verify its `.sha256` checksum, install with `npm install --ignore-scripts --no-audit --no-fund ./ocpt-universal-0.6.0.tgz`, and point `opencode.jsonc` at `node_modules/ocpt-universal`.
+- **State Compatibility:** 100% backward-compatible with existing v1/v2/v3 `tasks.json` and v1 `project-memory.json` files. All new fields use safe additive defaults with zero data loss.
+
+---
+
 ## [0.5.0] - 2026-12-16
 
 ### Highlights

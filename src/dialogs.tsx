@@ -1,6 +1,44 @@
 import type { Context } from "@opencode/plugin/tui/plugin";
+import type {
+	DecisionView,
+	HypothesisView,
+	Inspection,
+	MemoryView,
+} from "./rpc.js";
 import type { TuiStore } from "./tui-state.js";
-import { ActionChip, Divider, resolvePalette } from "./tui-theme.js";
+import {
+	ActionChip,
+	bar,
+	Divider,
+	resolvePalette,
+	type Tone,
+} from "./tui-theme.js";
+
+export async function confirmAndRun(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+	opts: {
+		title: string;
+		message: string;
+		command: string;
+		confirmLabel?: string;
+	},
+): Promise<boolean> {
+	if (ctx.ui?.dialog?.confirm) {
+		const accepted = await ctx.ui.dialog.confirm({
+			title: opts.title,
+			message: opts.message,
+			label: {
+				confirm: opts.confirmLabel ?? "Confirm",
+				cancel: "Cancel",
+			},
+		});
+		if (!accepted) return false;
+	}
+	await store.runAction(sessionID, opts.command);
+	return true;
+}
 
 export function showNoticeDialog(
 	ctx: Context,
@@ -54,6 +92,7 @@ export function showNoticeDialog(
 						const isChecked = trimmed.startsWith("✓");
 						const isActive = trimmed.startsWith("●");
 						const isPending = trimmed.startsWith("○");
+						const isWarn = trimmed.startsWith("▲");
 						const isCmd = trimmed.startsWith("/ocpt");
 						const isSection =
 							!raw.startsWith(" ") &&
@@ -62,12 +101,12 @@ export function showNoticeDialog(
 							trimmed.length < 36;
 						const fg = isChecked
 							? palette.feedback.success.fg
-							: isActive || isCmd
-								? palette.feedback.info.fg
-								: isPending
-									? palette.muted
-									: isSection
-										? palette.text
+							: isWarn
+								? palette.feedback.warning.fg
+								: isActive || isCmd
+									? palette.feedback.info.fg
+									: isPending
+										? palette.muted
 										: palette.text;
 						return (
 							<text fg={fg} wrapMode="word">
@@ -87,11 +126,569 @@ export function showNoticeDialog(
 							tone="info"
 							onClick={() => {
 								dialog.clear();
-								store.openPanel("plan");
+								store.openPanel("overview");
 							}}
 						/>
 					)}
 				</box>
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
+}
+
+function statusTone(status: string): Tone {
+	switch (status) {
+		case "verified":
+		case "confirmed":
+		case "completed":
+		case "active":
+			return "success";
+		case "stale":
+		case "disputed":
+		case "challenged":
+		case "needs_review":
+			return "warning";
+		case "rejected":
+		case "failed":
+		case "interrupted":
+			return "error";
+		default:
+			return "info";
+	}
+}
+
+export function showMemoryDetailDialog(
+	ctx: Context,
+	store: TuiStore,
+	sessionID: string,
+	memory: MemoryView,
+	allMemories: MemoryView[],
+): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: `Memory · ${memory.id}`,
+			message: `${memory.title}\n\n${memory.content}`,
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	const tone = statusTone(memory.status);
+	const accent = palette.feedback[tone].fg;
+	const pct = Math.round(memory.confidence * 100);
+	const contradicts = memory.contradictsIds.map((cid) => {
+		const found = allMemories.find((m) => m.id === cid);
+		return found ? `${cid}: ${found.title}` : cid;
+	});
+
+	dialog.set?.({ size: "large", centered: true });
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			paddingLeft={1}
+			paddingRight={1}
+			gap={1}
+		>
+			<box flexDirection="row" justifyContent="space-between">
+				<text fg={accent} wrapMode="none" truncate>
+					<b>{`◆ Memory · ${memory.category} · ${memory.status.toUpperCase()}`}</b>
+				</text>
+				<ActionChip
+					label="[Esc]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+			<Divider palette={palette} width={58} />
+			<scrollbox maxHeight={18} width="100%">
+				<box flexDirection="column" gap={1} width="100%">
+					<text fg={palette.text} wrapMode="word">
+						<b>{memory.title}</b>
+					</text>
+					<text fg={palette.text} wrapMode="word">
+						{memory.content}
+					</text>
+					<text fg={palette.muted} wrapMode="none">
+						{`Confidence ${bar(pct, 100, 8)} ${pct}%${memory.outcome ? ` · outcome: ${memory.outcome}` : ""} · ${memory.id}`}
+					</text>
+					{Boolean(memory.staleReason) && (
+						<text fg={palette.feedback.warning.fg} wrapMode="word">
+							{`▲ Stale warning: ${memory.staleReason}`}
+						</text>
+					)}
+					{contradicts.length > 0 && (
+						<box
+							flexDirection="column"
+							border={["left"]}
+							borderStyle="single"
+							borderColor={palette.feedback.warning.fg}
+							paddingLeft={1}
+						>
+							<text fg={palette.feedback.warning.fg}>
+								<b>Contradictions (requires review)</b>
+							</text>
+							{contradicts.map((c) => (
+								<text fg={palette.text} wrapMode="word">
+									{`▲ ${c}`}
+								</text>
+							))}
+						</box>
+					)}
+					<box flexDirection="column">
+						<text fg={palette.text}>
+							<b>Evidence & Provenance</b>
+						</text>
+						{memory.evidence.length > 0 ? (
+							memory.evidence.map((ev) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`· [${ev.provenance ?? ev.type}] ${ev.reference}${ev.summary ? ` — ${ev.summary}` : ""}`}
+								</text>
+							))
+						) : (
+							<text fg={palette.faint}>
+								No direct evidence attached (provisional).
+							</text>
+						)}
+					</box>
+					{memory.files.length > 0 && (
+						<text fg={palette.muted} wrapMode="word">
+							{`Files: ${memory.files.join(", ")}`}
+						</text>
+					)}
+					{memory.tags.length > 0 && (
+						<text fg={palette.faint} wrapMode="word">
+							{`Tags: ${memory.tags.join(" · ")}`}
+						</text>
+					)}
+				</box>
+			</scrollbox>
+			<Divider palette={palette} width={58} />
+			<box flexDirection="row" justifyContent="space-between">
+				<ActionChip
+					label="[Forget Memory]"
+					palette={palette}
+					tone="error"
+					onClick={() => {
+						dialog.clear();
+						void confirmAndRun(ctx, store, sessionID, {
+							title: "Forget Project Brain Memory?",
+							message: `Permanently remove "${memory.title}" (${memory.id}) from Project Brain?`,
+							command: `memory forget ${memory.id}`,
+							confirmLabel: "Forget",
+						});
+					}}
+				/>
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
+}
+
+export function showMilestoneDetailDialog(
+	ctx: Context,
+	step: NonNullable<Inspection["task"]>["plan"][number],
+	plan: NonNullable<Inspection["task"]>["plan"],
+): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: `Milestone #${step.index + 1}`,
+			message: step.label,
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	const tone: Tone = step.done ? "success" : step.ready ? "info" : "warning";
+	const stateLabel = step.done ? "Completed" : step.ready ? "Ready" : "Blocked";
+	const dependents = plan.filter((p) => p.depends.includes(step.index));
+
+	dialog.set?.({ size: "medium", centered: true });
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			paddingLeft={1}
+			paddingRight={1}
+			gap={1}
+		>
+			<box flexDirection="row" justifyContent="space-between">
+				<text fg={palette.feedback[tone].fg}>
+					<b>{`◆ Milestone #${step.index + 1} · ${stateLabel}`}</b>
+				</text>
+				<ActionChip
+					label="[Esc]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+			<Divider palette={palette} width={52} />
+			<text fg={palette.text} wrapMode="word">
+				<b>{step.label}</b>
+			</text>
+			<text fg={palette.muted}>{`Risk: ${step.risk.toUpperCase()}`}</text>
+			<box flexDirection="column">
+				<text fg={palette.text}>
+					<b>Dependencies</b>
+				</text>
+				{step.depends.length > 0 ? (
+					step.depends.map((depIdx) => {
+						const dep = plan[depIdx];
+						return (
+							<text
+								fg={
+									dep?.done
+										? palette.feedback.success.fg
+										: palette.feedback.warning.fg
+								}
+								wrapMode="word"
+							>
+								{`${dep?.done ? "✓" : "○"} #${depIdx + 1} ${dep?.label ?? "Unknown"}`}
+							</text>
+						);
+					})
+				) : (
+					<text fg={palette.faint}>None (can start immediately)</text>
+				)}
+			</box>
+			{dependents.length > 0 && (
+				<box flexDirection="column">
+					<text fg={palette.text}>
+						<b>Unblocks</b>
+					</text>
+					{dependents.map((d) => (
+						<text fg={palette.muted} wrapMode="word">
+							{`→ #${d.index + 1} ${d.label}`}
+						</text>
+					))}
+				</box>
+			)}
+			<Divider palette={palette} width={52} />
+			<box flexDirection="row" justifyContent="flex-end">
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
+}
+
+export function showHypothesisDetailDialog(
+	ctx: Context,
+	h: HypothesisView,
+): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: `Hypothesis ${h.id}`,
+			message: h.claim,
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	const tone = statusTone(h.status);
+	const pct = Math.round(h.confidence * 100);
+
+	dialog.set?.({ size: "medium", centered: true });
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			paddingLeft={1}
+			paddingRight={1}
+			gap={1}
+		>
+			<box flexDirection="row" justifyContent="space-between">
+				<text fg={palette.feedback[tone].fg}>
+					<b>{`◆ Hypothesis ${h.id} · ${h.status.toUpperCase()}`}</b>
+				</text>
+				<ActionChip
+					label="[Esc]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+			<Divider palette={palette} width={54} />
+			<scrollbox maxHeight={16} width="100%">
+				<box flexDirection="column" gap={1} width="100%">
+					<text fg={palette.text} wrapMode="word">
+						<b>{h.claim}</b>
+					</text>
+					<text fg={palette.muted}>
+						{`Confidence ${bar(pct, 100, 8)} ${pct}%`}
+					</text>
+					{Boolean(h.rejectionReason) && (
+						<text fg={palette.feedback.error.fg} wrapMode="word">
+							{`✕ Rejection reason: ${h.rejectionReason}`}
+						</text>
+					)}
+					{Boolean(h.nextAction) && (
+						<text fg={palette.feedback.info.fg} wrapMode="word">
+							{`▶ Next check: ${h.nextAction}`}
+						</text>
+					)}
+					{(h.evidence?.length ?? 0) > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.success.fg}>
+								<b>Supporting Evidence</b>
+							</text>
+							{(h.evidence ?? []).map((e) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`+ ${e}`}
+								</text>
+							))}
+						</box>
+					)}
+					{(h.contradictingEvidence?.length ?? 0) > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.error.fg}>
+								<b>Contradicting Evidence</b>
+							</text>
+							{(h.contradictingEvidence ?? []).map((e) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`- ${e}`}
+								</text>
+							))}
+						</box>
+					)}
+				</box>
+			</scrollbox>
+			<Divider palette={palette} width={54} />
+			<box flexDirection="row" justifyContent="flex-end">
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
+}
+
+export function showDecisionDetailDialog(ctx: Context, d: DecisionView): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: `Decision ${d.id}`,
+			message: `${d.choice}\n\n${d.rationale}`,
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	const tone = statusTone(d.status);
+	const pct = Math.round(d.confidence * 100);
+
+	dialog.set?.({ size: "medium", centered: true });
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			paddingLeft={1}
+			paddingRight={1}
+			gap={1}
+		>
+			<box flexDirection="row" justifyContent="space-between">
+				<text fg={palette.feedback[tone].fg}>
+					<b>{`◆ Decision ${d.id} · ${d.status.toUpperCase()}`}</b>
+				</text>
+				<ActionChip
+					label="[Esc]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+			<Divider palette={palette} width={54} />
+			<scrollbox maxHeight={16} width="100%">
+				<box flexDirection="column" gap={1} width="100%">
+					<text fg={palette.text} wrapMode="word">
+						<b>{d.choice}</b>
+					</text>
+					<text fg={palette.muted} wrapMode="word">
+						{`Rationale: ${d.rationale}`}
+					</text>
+					<text fg={palette.faint}>
+						{`Confidence ${pct}%${d.supersededBy ? ` · superseded by ${d.supersededBy}` : ""}`}
+					</text>
+					{d.alternatives.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.text}>
+								<b>Alternatives Considered</b>
+							</text>
+							{d.alternatives.map((a) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`· ${a}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.consequences.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.text}>
+								<b>Consequences</b>
+							</text>
+							{d.consequences.map((c) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`· ${c}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.evidence.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.success.fg}>
+								<b>Supporting Evidence</b>
+							</text>
+							{d.evidence.map((e) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`✓ ${e}`}
+								</text>
+							))}
+						</box>
+					)}
+				</box>
+			</scrollbox>
+			<Divider palette={palette} width={54} />
+			<box flexDirection="row" justifyContent="flex-end">
+				<ActionChip
+					label="[Close]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+		</box>
+	));
+}
+
+export function showDelegationDetailDialog(
+	ctx: Context,
+	d: Inspection["delegations"][number],
+): void {
+	const dialog = ctx.ui?.dialog;
+	if (!dialog) return;
+	if (!dialog.show) {
+		void dialog.alert?.({
+			title: `Specialist · ${d.role}`,
+			message: d.summary ?? d.goal,
+		});
+		return;
+	}
+	const palette = resolvePalette(ctx.theme);
+	const tone = statusTone(d.status);
+
+	dialog.set?.({ size: "large", centered: true });
+	dialog.show(() => (
+		<box
+			flexDirection="column"
+			width="100%"
+			paddingLeft={1}
+			paddingRight={1}
+			gap={1}
+		>
+			<box flexDirection="row" justifyContent="space-between">
+				<text fg={palette.feedback[tone].fg}>
+					<b>{`◆ ${d.role} · ${d.status.toUpperCase()}${d.evidenceQuality ? ` · evidence:${d.evidenceQuality}` : ""}`}</b>
+				</text>
+				<ActionChip
+					label="[Esc]"
+					palette={palette}
+					onClick={() => dialog.clear()}
+				/>
+			</box>
+			<Divider palette={palette} width={58} />
+			<scrollbox maxHeight={18} width="100%">
+				<box flexDirection="column" gap={1} width="100%">
+					<text fg={palette.text} wrapMode="word">
+						<b>{`Objective: ${d.goal}`}</b>
+					</text>
+					{d.scope.length > 0 && (
+						<text fg={palette.faint} wrapMode="word">
+							{`Scope: ${d.scope.join(", ")}`}
+						</text>
+					)}
+					{Boolean(d.summary) && (
+						<text fg={palette.text} wrapMode="word">
+							{d.summary}
+						</text>
+					)}
+					{d.findings.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.text}>
+								<b>Findings</b>
+							</text>
+							{d.findings.map((f) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`· ${f}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.evidence.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.success.fg}>
+								<b>Evidence</b>
+							</text>
+							{d.evidence.map((e) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`✓ ${e}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.risks.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.warning.fg}>
+								<b>Risks</b>
+							</text>
+							{d.risks.map((rk) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`▲ ${rk}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.recommendations.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.info.fg}>
+								<b>Recommendations</b>
+							</text>
+							{d.recommendations.map((rec) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`→ ${rec}`}
+								</text>
+							))}
+						</box>
+					)}
+					{d.unresolvedQuestions.length > 0 && (
+						<box flexDirection="column">
+							<text fg={palette.feedback.warning.fg}>
+								<b>Unresolved Questions</b>
+							</text>
+							{d.unresolvedQuestions.map((q) => (
+								<text fg={palette.muted} wrapMode="word">
+									{`? ${q}`}
+								</text>
+							))}
+						</box>
+					)}
+				</box>
+			</scrollbox>
+			<Divider palette={palette} width={58} />
+			<box flexDirection="row" justifyContent="flex-end">
 				<ActionChip
 					label="[Close]"
 					palette={palette}
@@ -132,19 +729,19 @@ export async function openModeDialog(
 			{
 				title: "Deep",
 				value: "deep",
-				description: "Focused work (up to 4 cycles), thorough reasoning",
+				description: "Focused work (up to 6 cycles), thorough reasoning",
 				category: "Modes",
 			},
 			{
 				title: "Balanced",
 				value: "balanced",
-				description: "Default multi-cycle execution (up to 6 cycles)",
+				description: "Targeted multi-cycle execution (up to 3 cycles)",
 				category: "Modes",
 			},
 			{
 				title: "Maximum",
 				value: "maximum",
-				description: "Extended persistence (up to 12 cycles + scheduled wake)",
+				description: "Extended persistence (up to 10 cycles + scheduled wake)",
 				category: "Modes",
 			},
 		],
@@ -227,21 +824,27 @@ export async function openQuickMenu(
 		category: string;
 	}> = [
 		{
-			title: "Open Mission Control Panel",
+			title: "Open Mission Control · Overview",
+			value: "panel:overview",
+			description: "Live objective status, phase, blockers & next action",
+			category: "Views",
+		},
+		{
+			title: "Open Mission Control · Plan",
 			value: "panel:plan",
-			description: "Full interactive Plan, Brain, Specialists & Telemetry view",
+			description: "Inspect milestones, dependencies & verification evidence",
 			category: "Views",
 		},
 		{
 			title: "Open Project Brain & Cognitive View",
 			value: "panel:brain",
-			description: "Inspect hypotheses, complexity, and persistent memories",
+			description: "Search memories, provenance, contradictions & hypotheses",
 			category: "Views",
 		},
 		{
 			title: "Open AgentScope Telemetry",
 			value: "panel:telemetry",
-			description: "Cache sparkline, token breakdown, and tool latency",
+			description: "Cache sparkline, token breakdown & tool latency",
 			category: "Views",
 		},
 	];
@@ -287,7 +890,7 @@ export async function openQuickMenu(
 		});
 		options.push({
 			title: "Stop & Cancel Objective",
-			value: "cmd:stop",
+			value: "confirm:stop",
 			description: "Cancel current task and archive it in history",
 			category: "Objective",
 		});
@@ -308,7 +911,8 @@ export async function openQuickMenu(
 		options,
 	});
 	if (!choice) return;
-	if (choice === "panel:plan") store.openPanel("plan");
+	if (choice === "panel:overview") store.openPanel("overview");
+	else if (choice === "panel:plan") store.openPanel("plan");
 	else if (choice === "panel:brain") store.openPanel("brain");
 	else if (choice === "panel:telemetry") store.openPanel("telemetry");
 	else if (choice === "dialog:start")
@@ -317,7 +921,15 @@ export async function openQuickMenu(
 		await openModeDialog(ctx, store, sessionID);
 	else if (choice === "dialog:specialists")
 		await openSpecialistsDialog(ctx, store, sessionID);
-	else if (choice.startsWith("cmd:")) {
+	else if (choice === "confirm:stop") {
+		await confirmAndRun(ctx, store, sessionID, {
+			title: "Cancel Active Objective?",
+			message:
+				"Stop and cancel the current OCPT objective? Completed checkpoints will remain in history.",
+			command: "stop",
+			confirmLabel: "Cancel Task",
+		});
+	} else if (choice.startsWith("cmd:")) {
 		await store.runAction(sessionID, choice.slice(4));
 	}
 }

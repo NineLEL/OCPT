@@ -123,14 +123,16 @@ export function sidebar(
 						)}
 						<text
 							fg={
-								t.verified === t.criteria
-									? palette.feedback.success.fg
-									: palette.muted
+								(t.staleCriteria ?? 0) > 0
+									? palette.feedback.warning.fg
+									: t.verified === t.criteria
+										? palette.feedback.success.fg
+										: palette.muted
 							}
 							wrapMode="none"
 							truncate
 						>
-							{`Checks  ${meter(t.verified, t.criteria)}  ${t.verified}/${t.criteria}`}
+							{`Checks  ${meter(t.verified, t.criteria)}  ${t.verified}/${t.criteria}${t.staleCriteria ? ` · ${t.staleCriteria}!` : ""}`}
 						</text>
 						{!!t.focus && (
 							<text fg={t.hint ? accent : palette.text} maxHeight={2} truncate>
@@ -148,11 +150,22 @@ export function sidebar(
 							</text>
 						)}
 						{((t.hypotheses ?? 0) > 0 ||
+							(t.openQuestions ?? 0) > 0 ||
+							(t.risksCount ?? 0) > 0 ||
 							(t.memories ?? 0) > 0 ||
 							(t.delegations ?? 0) > 0 ||
+							(t.unresolvedConflicts ?? 0) > 0 ||
 							t.complexity === "complex" ||
 							t.complexity === "critical") && (
-							<text fg={palette.muted} truncate wrapMode="none">
+							<text
+								fg={
+									(t.unresolvedConflicts ?? 0) > 0
+										? palette.feedback.warning.fg
+										: palette.muted
+								}
+								truncate
+								wrapMode="none"
+							>
 								{[
 									t.complexity === "complex" || t.complexity === "critical"
 										? t.complexity
@@ -160,9 +173,14 @@ export function sidebar(
 									t.hypotheses
 										? `Hyp ${t.confirmedHypotheses ?? 0}/${t.hypotheses}`
 										: "",
+									t.openQuestions ? `?${t.openQuestions}` : "",
+									t.risksCount ? `▲${t.risksCount}` : "",
 									t.memories ? `Mem ${t.memories}` : "",
 									t.delegations
 										? `Workers ${t.activeWorkers ?? 0}/${t.delegations}`
+										: "",
+									t.unresolvedConflicts
+										? `Conflicts ${t.unresolvedConflicts}`
 										: "",
 								]
 									.filter(Boolean)
