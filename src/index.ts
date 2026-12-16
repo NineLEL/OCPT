@@ -1,7 +1,7 @@
 import * as Plugin from "@opencode/plugin/promise/plugin";
 import { command } from "./commands.js";
 import { channel } from "./rpc.js";
-import { sidebar } from "./presentation.js";
+import { inspectSession, sidebar } from "./presentation.js";
 import { current } from "./store.js";
 import { z } from "zod";
 import { Runtime, tail } from "./runtime.js";
@@ -9,10 +9,65 @@ import { IntakeError } from "./intake.js";
 import { running } from "./state.js";
 import type { Store } from "./store.js";
 
+const commandTitles: Record<string, string> = {
+	status: "Task overview",
+	cache: "Session cache",
+	usage: "AgentScope · usage",
+	spec: "Specification",
+	history: "Recent tasks",
+	capabilities: "Capabilities",
+	think: "Cognitive state",
+	memory: "Project Brain",
+	help: "Command guide",
+	"": "Command guide",
+};
+
+async function runUserCommand(r: Runtime, sessionID: string, raw: string) {
+	const op = raw.trim().split(/\s+/)[0] ?? "";
+	let text: string,
+		error = false;
+	try {
+		text = await command(r, sessionID, raw);
+	} catch (cause) {
+		error = true;
+		const issue = cause instanceof z.ZodError ? cause.issues[0] : undefined;
+		if (cause instanceof IntakeError) text = cause.message;
+		else if ((op === "start" || op === "amend") && cause instanceof SyntaxError)
+			text = "Invalid task JSON. Use /ocpt start <objective> or a JSON object.";
+		else if (issue?.code === "too_big" && issue.path[0] === "objective")
+			text = `Objective exceeds ${issue.maximum} characters. Shorten it or move details into the description.`;
+		else if (issue && ["start", "capture", "amend"].includes(op))
+			text =
+				"Check the scope. Limit each criterion and constraint to 600 characters and remove credentials.";
+		else if (["start", "amend", "capture", "spec"].includes(op))
+			text =
+				"Could not import scope. Check the source, permissions and extracted field sizes.";
+		else if (op === "resume")
+			text =
+				"Check /ocpt history for the task ID. Pause an active or scheduled task before transferring it.";
+		else if (op === "enable" || op === "disable")
+			text = "Choose an available name from /ocpt capabilities.";
+		else
+			text =
+				"Request declined. Check /ocpt status and permissions, or use /ocpt help for syntax.";
+	}
+	r.changed(sessionID);
+	return {
+		ok: !error,
+		error,
+		text,
+		title: error
+			? "Action needed"
+			: Object.hasOwn(commandTitles, op)
+				? (commandTitles[op] ?? "")
+				: "",
+	};
+}
+
 export async function install(ctx: Plugin.Context, store?: Store) {
 	const r = new Runtime(ctx, store),
 		abort = new AbortController();
-	// Sidebar reads must never recover, resume or otherwise mutate a task.
+	// Sidebar & inspect reads must never recover, resume or otherwise mutate a task.
 	const channelRegistration = await ctx.rpc.register(channel, {
 		sidebar: async ({ sessionID }) => {
 			const task = r.sessions.get(sessionID)?.task;
@@ -24,6 +79,18 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 				current(tasks, sessionID) ??
 					tasks.findLast((t) => t.session === sessionID),
 			);
+		},
+		inspect: async ({ sessionID }) => {
+			const { tasks } = await r.store.load();
+			const task =
+				r.sessions.get(sessionID)?.task ??
+				current(tasks, sessionID) ??
+				tasks.findLast((t) => t.session === sessionID);
+			return inspectSession(r, sessionID, task, tasks);
+		},
+		action: async ({ sessionID, command: raw }) => {
+			const res = await runUserCommand(r, sessionID, raw);
+			return { ok: res.ok, title: res.title, text: res.text };
 		},
 	});
 	const previous = new WeakMap<object, string>();
@@ -48,61 +115,12 @@ export async function install(ctx: Plugin.Context, store?: Store) {
 			name: "ocpt",
 			description: "Track an objective, review progress and manage specialists",
 			async execute({ sessionID, prompt }) {
-				const op = prompt.text.trim().split(/\s+/)[0] ?? "";
-				const titles: Record<string, string> = {
-					status: "Task overview",
-					cache: "Session cache",
-					usage: "AgentScope · usage",
-					spec: "Specification",
-					history: "Recent tasks",
-					capabilities: "Capabilities",
-					think: "Cognitive state",
-					memory: "Project Brain",
-					help: "Command guide",
-					"": "Command guide",
-				};
-				let text: string,
-					error = false;
-				try {
-					text = await command(r, sessionID, prompt.text);
-				} catch (cause) {
-					error = true;
-					const issue =
-						cause instanceof z.ZodError ? cause.issues[0] : undefined;
-					if (cause instanceof IntakeError) text = cause.message;
-					else if (
-						(op === "start" || op === "amend") &&
-						cause instanceof SyntaxError
-					)
-						text =
-							"Invalid task JSON. Use /ocpt start <objective> or a JSON object.";
-					else if (issue?.code === "too_big" && issue.path[0] === "objective")
-						text = `Objective exceeds ${issue.maximum} characters. Shorten it or move details into the description.`;
-					else if (issue && ["start", "capture", "amend"].includes(op))
-						text =
-							"Check the scope. Limit each criterion and constraint to 600 characters and remove credentials.";
-					else if (["start", "amend", "capture", "spec"].includes(op))
-						text =
-							"Could not import scope. Check the source, permissions and extracted field sizes.";
-					else if (op === "resume")
-						text =
-							"Check /ocpt history for the task ID. Pause an active or scheduled task before transferring it.";
-					else if (op === "enable" || op === "disable")
-						text = "Choose an available name from /ocpt capabilities.";
-					else
-						text =
-							"Request declined. Check /ocpt status and permissions, or use /ocpt help for syntax.";
-				}
-				r.changed(sessionID);
+				const res = await runUserCommand(r, sessionID, prompt.text);
 				await channelRegistration.events.emit("notice", {
 					sessionID,
-					text,
-					error,
-					title: error
-						? "Action needed"
-						: Object.hasOwn(titles, op)
-							? titles[op]
-							: "",
+					text: res.text,
+					error: res.error,
+					title: res.title,
 				});
 			},
 		}),

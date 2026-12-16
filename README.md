@@ -29,24 +29,29 @@ In the **target project's** `opencode.jsonc`, append an entry to the existing `p
 
 OpenCode watches the plugin config. In the terminal UI, try `/ocpt`, then `/ocpt capabilities`. Use `/reload` if needed. Short responses are toasts; longer ones use a dialog. These commands do not start a model call. The package has no desktop-specific view. Other clients need to subscribe to the `ocpt` RPC `notice` event for command output. See [compatibility](docs/compatibility.md) for version and test boundaries.
 
-## Session sidebar
+## Session sidebar & TUI
 
-Start an objective or enable a specialist to see the OCPT card in OpenCode's session sidebar. Click its header to collapse or expand it. The card updates as work progresses, without polling or model calls.
+Start an objective or enable a specialist to see the OCPT card in OpenCode's session sidebar. Click its header to collapse or expand it, switch inline views (`Now`, `Plan`, `Brain`, `Tools`), or click `Panel↗` to open the full **OCPT Mission Control** panel. Every surface updates reactively without polling or model calls.
 
 ```text
-▾ OCPT             ● In progress
-Improve payment retries
-Deep · Cycle 0/6 · Work
-Steps   ━━━━━┄┄┄┄┄  1/2
-Checks  ┄┄┄┄┄┄┄┄┄┄  0/1
-Next: Verify retry limits
-TestMind
-Cache 98.8% · /ocpt status
+┃ ▾ OCPT              ● In progress
+┃ Improve payment retries
+┃ Deep · Cycle 0/6 · Work
+┃ Steps   ━━━━━┄┄┄┄┄  1/2
+┃ Checks  ┄┄┄┄┄┄┄┄┄┄  0/1
+┃ Next: Verify retry limits
+┃ ◆ TestMind
+┃ Recent 84.2% ▆▇█ · $0.0120
+┃ Now Plan Brain Tools       Panel↗
+┃ Cache 98.8% · /ocpt status
 ```
 
-**Steps** counts completed milestones. **Checks** counts criteria backed by evidence. **Cycle** counts automatic continuations in this run. A paused or blocked task shows how to continue. Cache reuse appears only when OpenCode supplies nonzero session input totals. It is the share read from cache, including cache writes in the denominator, not a cost estimate.
+- **Sidebar card (`sidebar.content`) & quick bar (`sidebar.footer`):** Left-accented card styled with your active OpenCode theme, inline tabs for milestones/criteria, cognitive hypotheses, specialist tools, and AgentScope cache sparkline (`▁▂▃▄▅▆▇█`), plus one-click Pause/Resume and panel toggle in the sidebar footer.
+- **Mission Control panel (`session.panel`):** Full split or fullscreen interactive dashboard with five tabs — **Plan** (milestones, verification criteria, quick controls, mode selector), **Brain** (cognitive phase stepper, thinking mode toggle, hypotheses with confidence bars, Project Brain memories), **Specialists** (one-click enable/disable, auto-routing toggle, delegated workers), **Telemetry** (AgentScope cache sparkline, token breakdown, tool latency chart), and **History** (recent workspace objectives with one-click resume).
+- **Prompt status pill (`prompt.footer.status`) & attention banner (`session.composer.top`):** Keeps live OCPT progress visible and clickable even when the sidebar is hidden, and surfaces a focused callout above the composer only when an objective pauses, blocks, detects a changed spec, or hits low cache reuse.
+- **Command Palette & styled dialogs:** Open OpenCode's command palette for `OCPT: Toggle Mission Control Panel`, `OCPT: Quick Actions…`, `OCPT: Start New Objective…`, `OCPT: Switch Execution Mode…`, `OCPT: Manage Specialists…`, and `OCPT: Pause or Resume Objective`. Long command outputs open in a formatted scrollable dialog with a shortcut to Mission Control.
 
-Use `/ocpt status` for the full plan, verification criteria, checkpoint and task ID, including when the sidebar is hidden. Use `/ocpt` for the command guide.
+**Steps** counts completed milestones. **Checks** counts criteria backed by evidence. **Cycle** counts automatic continuations in this run. Cache reuse appears only when OpenCode supplies nonzero session input totals. Use `/ocpt status` for a text summary or `/ocpt` for the command guide.
 
 ## First task
 

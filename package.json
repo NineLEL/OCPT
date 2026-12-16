@@ -1,6 +1,6 @@
 {
 	"name": "ocpt-universal",
-	"version": "0.3.0",
+	"version": "0.5.0",
 	"description": "Provider-neutral persistent objectives and on-demand specialists for OpenCode V2",
 	"type": "module",
 	"exports": {

@@ -1,10 +1,11 @@
+import { manifest } from "./capabilities/registry.js";
 import { hypothesisSummary } from "./cognitive.js";
-import { modes, type Options } from "./config.js";
+import { capability, modes, type Options } from "./config.js";
 import type { Metrics } from "./observe.js";
-import { budgetLabel, cacheWarning, rolling, rate } from "./usage.js";
-import type { Card } from "./rpc.js";
+import type { Card, Inspection } from "./rpc.js";
 import type { Runtime } from "./runtime.js";
-import { ready, terminal, type Task } from "./state.js";
+import { ready, running, terminal, type Task } from "./state.js";
+import { budgetLabel, cacheWarning, rate, rolling } from "./usage.js";
 
 export const labels = {
 	CREATED: "Created",
@@ -39,6 +40,48 @@ export function line(value: string, limit = 600) {
 				.slice(0, limit - 1)
 				.join("")}…`;
 }
+
+function buildPlanViews(t: Task) {
+	const readySet = new Set(ready(t));
+	return t.plan.map((step, index) => ({
+		index,
+		label: line(step.label, 96),
+		done: step.done,
+		ready: readySet.has(index),
+		risk: step.risk,
+		depends: step.depends,
+	}));
+}
+
+function buildCriteriaViews(t: Task) {
+	return t.criteria.map((c, index) => {
+		const ev = t.evidence.find((e) => e.criterion === index);
+		return {
+			index,
+			label: c === t.objective ? "Verify the objective" : line(c, 96),
+			verified: Boolean(ev),
+			...(ev?.summary ? { summary: line(ev.summary, 112) } : {}),
+		};
+	});
+}
+
+function selectPlanPreview(t: Task) {
+	const all = buildPlanViews(t);
+	if (all.length <= 4) return all;
+	const pending = all.filter((s) => !s.done);
+	const recentDone = all.filter((s) => s.done).slice(-1);
+	const merged = [...recentDone, ...pending.slice(0, 4 - recentDone.length)];
+	return merged.length ? merged : all.slice(-4);
+}
+
+function buildSparkline(t: Task) {
+	if (!t.usage.window.length) return undefined;
+	return t.usage.window.map((sample) => {
+		const value = rate(sample);
+		return value === undefined ? null : Math.round(value);
+	});
+}
+
 export function taskView(
 	t: Task,
 	maxCycles?: number,
@@ -57,6 +100,23 @@ export function taskView(
 			focus = "Verify the remaining criteria";
 		else if (t.phase === "plan") focus = "Plan the first step";
 	}
+	const activeWorkers = t.delegations.filter(
+		(d) => d.status === "running" || d.status === "waiting",
+	).length;
+	const activeHypotheses = t.cognitive?.hypotheses
+		.filter((h) => h.status !== "rejected" && h.status !== "superseded")
+		.slice(0, 3)
+		.map((h) => ({
+			id: h.id,
+			status: h.status,
+			confidence: h.confidence,
+			claim: line(h.claim, 80),
+		}));
+	const sparkline = buildSparkline(t);
+	const planPreview = t.plan.length ? selectPlanPreview(t) : undefined;
+	const criteriaPreview = t.criteria.length
+		? buildCriteriaViews(t).slice(0, 4)
+		: undefined;
 	return {
 		label: paused
 			? "Paused"
@@ -86,11 +146,22 @@ export function taskView(
 		hint: t.waiting ? line(t.waiting.condition.replace(/^User: /, ""), 80) : "",
 		complexity: t.cognitive?.complexity.level,
 		cognitivePhase: t.cognitive?.phase,
+		thinkingMode: t.cognitive?.thinkingMode,
 		hypotheses: t.cognitive ? hypothesisSummary(t.cognitive).total : undefined,
 		confirmedHypotheses: t.cognitive
 			? hypothesisSummary(t.cognitive).confirmed
 			: undefined,
 		delegations: t.delegations.length || undefined,
+		activeWorkers: activeWorkers || undefined,
+		specChanged: t.spec?.changed || undefined,
+		canPause: !closed && running(t),
+		canResume: !closed && !!t.waiting,
+		canVerify: !closed && t.evidence.length < t.criteria.length,
+		canStop: !closed,
+		sparkline,
+		planPreview,
+		criteriaPreview,
+		activeHypotheses: activeHypotheses?.length ? activeHypotheses : undefined,
 	};
 }
 export function sidebar(r: Runtime, id: string, task?: Task): Card {
@@ -114,8 +185,192 @@ export function sidebar(r: Runtime, id: string, task?: Task): Card {
 		view.phase = "";
 		view.focus = "Check the last action before continuing.";
 		view.hint = "/ocpt resume";
+		view.canPause = false;
+		view.canResume = true;
 	}
 	return { active: [...(s?.router.active.keys() ?? [])], task: view };
+}
+
+export async function inspectSession(
+	r: Runtime,
+	id: string,
+	task: Task | undefined,
+	allTasks: Task[],
+): Promise<Inspection> {
+	const s = r.sessions.get(id);
+	const view = task ? taskView(task, r.settings.maxCycles) : null;
+	const interrupted = Boolean(
+		view && task && !s?.task && !terminal(task) && !task.waiting,
+	);
+	if (interrupted && view) {
+		view.label = "Interrupted";
+		view.tone = "warning";
+		view.phase = "";
+		view.focus = "Check the last action before continuing.";
+		view.hint = "/ocpt resume";
+		view.canPause = false;
+		view.canResume = true;
+	}
+	const brainStats = await r.brain.stats().catch(() => ({
+		total: 0,
+		limit: 256,
+		byCategory: {},
+		byStatus: {},
+		recent: [],
+	}));
+	const activeSet = new Set(s?.router.active.keys() ?? []);
+	const disabledSet = new Set(s?.router.disabled ?? r.settings.disabled);
+	const auto = s?.router.auto ?? r.settings.auto;
+	const m = s?.metrics;
+	const sessionCalls = m ? [...m.calls.values()].reduce((a, b) => a + b, 0) : 0;
+	const topTools = m
+		? [...m.toolMs]
+				.sort((a, b) => b[1] - a[1])
+				.slice(0, 6)
+				.map(([name, ms]) => ({ name, ms: Math.round(ms) }))
+		: [];
+	const u = task?.usage;
+	return {
+		task:
+			task && view
+				? {
+						id: task.id,
+						label: view.label,
+						tone: view.tone,
+						objective: line(task.objective, 220),
+						description: line(task.description, 320),
+						mode: view.mode,
+						phase: view.phase,
+						done: view.done,
+						steps: view.steps,
+						verified: view.verified,
+						criteria: view.criteria,
+						cycle: view.cycle,
+						limit: view.limit,
+						focus: view.focus,
+						hint: view.hint,
+						waitingReason: task.waiting
+							? line(task.waiting.reason, 160)
+							: undefined,
+						specKind: task.spec?.kind,
+						specSections: task.spec?.sections.length ?? 0,
+						specChanged: Boolean(task.spec?.changed),
+						strategyChanges: task.strategy.changes,
+						strategyReason: task.strategy.reason
+							? line(task.strategy.reason, 160)
+							: undefined,
+						strategyLast: task.strategy.last
+							? line(task.strategy.last, 160)
+							: undefined,
+						plan: buildPlanViews(task),
+						criteriaList: buildCriteriaViews(task),
+						blockers: task.blockers.slice(-6).map((b) => line(b, 160)),
+						discoveries: task.discoveries.slice(-6).map((d) => line(d, 160)),
+						decisions: task.decisions.slice(-6).map((d) => line(d, 160)),
+						checkpointCount: task.checkpoints.length,
+						lastCheckpoint: (() => {
+							const reason = task.checkpoints.at(-1)?.reason;
+							return reason ? line(reason, 140) : undefined;
+						})(),
+						canPause: Boolean(view.canPause),
+						canResume: Boolean(view.canResume),
+						canVerify: Boolean(view.canVerify),
+						canStop: Boolean(view.canStop),
+					}
+				: null,
+		cognitive: task?.cognitive
+			? {
+					thinkingMode: task.cognitive.thinkingMode,
+					phase: task.cognitive.phase,
+					complexity: task.cognitive.complexity.level,
+					reason: line(task.cognitive.complexity.reason, 180),
+					nextAction: line(task.cognitive.nextAction, 180),
+					hypotheses: task.cognitive.hypotheses.map((h) => ({
+						id: h.id,
+						status: h.status,
+						confidence: h.confidence,
+						claim: line(h.claim, 140),
+					})),
+					openQuestions: task.cognitive.openQuestions
+						.slice(-6)
+						.map((q) => line(q, 140)),
+					risks: task.cognitive.risks.slice(-6).map((rk) => line(rk, 140)),
+				}
+			: null,
+		delegations: (task?.delegations ?? []).slice(-10).map((d) => ({
+			id: d.task.id,
+			role: d.task.role,
+			status: d.status,
+			goal: line(d.task.objective, 120),
+		})),
+		specialists: {
+			auto,
+			items: capability.options.map((name) => ({
+				name,
+				state: activeSet.has(name)
+					? "active"
+					: disabledSet.has(name)
+						? "disabled"
+						: "ready",
+				uses: manifest[name].uses,
+			})),
+			recent: (s?.router.history ?? [])
+				.slice(-6)
+				.reverse()
+				.map((h) => ({ name: h.name, reason: h.reason })),
+		},
+		brain: {
+			total: brainStats.total,
+			limit: brainStats.limit,
+			byCategory: brainStats.byCategory,
+			byStatus: brainStats.byStatus,
+			recent: brainStats.recent.slice(0, 12).map((entry) => ({
+				id: entry.id,
+				category: entry.category,
+				status: entry.status,
+				title: line(entry.title, 96),
+				confidence: entry.confidence,
+			})),
+		},
+		telemetry: {
+			steps: u?.steps ?? 0,
+			input: u?.input ?? 0,
+			output: u?.output ?? 0,
+			read: u?.read ?? 0,
+			write: u?.write ?? 0,
+			cost: u?.priced ? u.cost : undefined,
+			priced: u?.priced ?? 0,
+			rolling: u ? rolling(u) : undefined,
+			cacheLow: u ? cacheWarning(u, r.settings.cacheWarningPercent) : false,
+			sparkline: task ? (buildSparkline(task) ?? []) : [],
+			budget: u ? budgetLabel(u, r.settings) || undefined : undefined,
+			sessionCalls,
+			failures: m?.failures ?? 0,
+			loops: m?.loops ?? 0,
+			repeatedReads: m?.repeatedReads ?? 0,
+			repeatedSearches: m?.repeatedSearches ?? 0,
+			topTools,
+		},
+		history: allTasks
+			.toSorted((a, b) => b.updated - a.updated)
+			.slice(0, 8)
+			.map((t) => {
+				const v = taskView(t, r.settings.maxCycles);
+				return {
+					id: t.id,
+					label: v.label,
+					tone: v.tone,
+					objective: line(t.objective, 88),
+					mode: v.mode,
+					done: v.done,
+					steps: v.steps,
+					verified: v.verified,
+					criteria: v.criteria,
+					currentSession: t.session === id,
+					resumable: !terminal(t) && (Boolean(t.waiting) || t.session !== id),
+				};
+			}),
+	};
 }
 
 export function describe(t: Task, maxCycles?: number) {

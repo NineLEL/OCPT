@@ -175,3 +175,328 @@ test("a stale response cannot replace the current session card", async (t) => {
 	assert.doesNotMatch(view.captureCharFrame(), /private/);
 	assert.match(view.captureCharFrame(), /New objective/);
 });
+
+async function mountAll(t, f, extra = {}) {
+	const listeners = new Map();
+	const slots = new Map();
+	const keymapLayers = [];
+	let panelState;
+	let dialogElement;
+	const toasts = [];
+	const [session, setSession] = createSignal("s");
+	const ctx = {
+		client: {
+			rpc: () => ({
+				sidebar: (args) => f.rpc.sidebar(args),
+				inspect: (args) => f.rpc.inspect(args),
+				action: (args) => f.rpc.action(args),
+				events: {
+					on: (name, handler) => {
+						listeners.set(name, handler);
+						return () => listeners.delete(name);
+					},
+				},
+			}),
+		},
+		data: {
+			session: {
+				get: () => ({
+					location: { directory: "project" },
+					tokens: { input: 25, cache: { read: 75, write: 0 } },
+				}),
+			},
+		},
+		theme: {
+			text: {
+				base: "#ffffff",
+				muted: "#bbbbbb",
+				faint: "#777777",
+				feedback: Object.fromEntries(
+					["info", "warning", "error", "success"].map((k) => [
+						k,
+						{ base: "#00ff99", muted: "#00aa66" },
+					]),
+				),
+			},
+			border: { base: "#444444" },
+			background: {
+				raised: { base: "#18181b", high: "#27272a", max: "#3f3f46" },
+				feedback: Object.fromEntries(
+					["info", "warning", "error", "success"].map((k) => [
+						k,
+						{ base: "#1e293b" },
+					]),
+				),
+			},
+		},
+		keymap: {
+			layer: (factory) => {
+				keymapLayers.push(factory);
+			},
+		},
+		ui: {
+			router: {
+				current: () => ({ type: "session", sessionID: session() }),
+			},
+			toast: {
+				show: (opts) => toasts.push(opts),
+			},
+			dialog: {
+				set: () => {},
+				show: (render) => {
+					dialogElement = render;
+				},
+				clear: () => {
+					dialogElement = undefined;
+				},
+				alert: async () => {},
+			},
+			panel: {
+				open: (name) => {
+					panelState = { name, sessionID: session() };
+					return true;
+				},
+				close: () => {
+					panelState = undefined;
+				},
+				current: () => panelState,
+			},
+			slot: (claim) => {
+				const key = claim.prepend ?? claim.append;
+				slots.set(key, claim);
+				return () => slots.delete(key);
+			},
+		},
+		...extra,
+	};
+	const cleanup = await plugin.setup(ctx);
+	t.after(() => {
+		cleanup();
+		assert.equal(listeners.size, 0);
+	});
+	return {
+		ctx,
+		slots,
+		keymapLayers,
+		toasts,
+		getPanel: () => panelState,
+		getDialog: () => dialogElement,
+		setSession,
+		refresh: () =>
+			listeners.get("changed")?.({
+				data: { sessionID: session() },
+				location: { directory: "project" },
+			}),
+		emitNotice: (data) =>
+			listeners.get("notice")?.({
+				data,
+				location: { directory: "project" },
+			}),
+	};
+}
+
+test("sidebar tabs switch live between Overview, Plan, Brain and Tools and open Mission Control panel", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Refactor payment gateway and verify tests");
+	await f.cmd("enable TestMind");
+	await f.call({
+		action: "update",
+		data: JSON.stringify({
+			plan: [
+				{ label: "Audit gateway", depends: [], risk: "low" },
+				{ label: "Patch retry logic", depends: [0], risk: "high" },
+			],
+			done: 0,
+		}),
+	});
+	const env = await mountAll(t, f);
+	assert.ok(env.slots.has("sidebar.content"));
+	assert.ok(env.slots.has("sidebar.footer"));
+	assert.ok(env.slots.has("prompt.footer.status"));
+	assert.ok(env.slots.has("session.composer.top"));
+	assert.ok(env.slots.has("session.panel"));
+
+	// Check command palette registration
+	assert.equal(env.keymapLayers.length, 1);
+	const commands = env.keymapLayers[0]().commands;
+	assert.ok(commands.some((c) => c.id === "ocpt.panel.toggle" && c.palette));
+	assert.ok(commands.some((c) => c.id === "ocpt.menu" && c.palette));
+	assert.ok(commands.some((c) => c.id === "ocpt.specialists" && c.palette));
+
+	const view = await testRender(
+		() => env.slots.get("sidebar.content").render({ sessionID: "s" }),
+		{ width: 36, height: 16 },
+	);
+	t.after(() => view.renderer.destroy());
+
+	const overview = await view.waitForFrame((text) =>
+		text.includes("Patch retry logic"),
+	);
+	assert.ok(overview.includes("Now"), overview);
+	assert.ok(overview.includes("Plan"), overview);
+	assert.ok(overview.includes("Brain"), overview);
+	assert.ok(overview.includes("Panel↗"), overview);
+
+	// Click "Plan" tab on the tab bar row
+	const lines = overview.split("\n");
+	const tabRow = lines.findIndex(
+		(l) => l.includes("Now") && l.includes("Plan") && l.includes("Brain"),
+	);
+	assert.ok(tabRow >= 0, overview);
+	const planCol = lines[tabRow].indexOf("Plan");
+	await view.mockMouse.click(planCol + 1, tabRow);
+	const planFrame = await view.waitForFrame(
+		(text) => text.includes("Audit gateway") && text.includes("Verification"),
+	);
+	assert.ok(planFrame.includes("✓ Audit gateway"), planFrame);
+	assert.ok(planFrame.includes("▶ Patch retry logic !"), planFrame);
+
+	// Click "Panel↗" to open Mission Control panel
+	const panelLines = planFrame.split("\n");
+	const panelRow = panelLines.findIndex((l) => l.includes("Panel↗"));
+	const panelCol = panelLines[panelRow].indexOf("Panel↗");
+	await view.mockMouse.click(panelCol + 1, panelRow);
+	assert.equal(env.getPanel()?.name, "ocpt");
+});
+
+test("Mission Control panel renders Plan, Brain, Specialists, Telemetry and History tabs interactively", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Optimize search indexing");
+	await f.call({
+		action: "update",
+		data: JSON.stringify({
+			plan: [
+				{ label: "Benchmark queries", depends: [], risk: "low" },
+				{ label: "Add trigram index", depends: [0], risk: "medium" },
+			],
+			done: 0,
+		}),
+	});
+	const inspectLoaded = Promise.withResolvers();
+	const rawInspect = f.rpc.inspect;
+	f.rpc.inspect = (args) =>
+		rawInspect(args).then((result) => {
+			inspectLoaded.resolve(result);
+			return result;
+		});
+	const env = await mountAll(t, f);
+	let fullscreen = false;
+	let closed = false;
+	const view = await testRender(
+		() =>
+			env.slots.get("session.panel").render({
+				name: "ocpt",
+				sessionID: "s",
+				width: 68,
+				presentation: fullscreen ? "fullscreen" : "panel",
+				focused: true,
+				focus: () => {},
+				close: () => {
+					closed = true;
+				},
+				toggleFullscreen: () => {
+					fullscreen = !fullscreen;
+				},
+			}),
+		{ width: 68, height: 24 },
+	);
+	t.after(() => view.renderer.destroy());
+
+	await inspectLoaded.promise;
+	const planScreen = await view.waitForFrame((text) =>
+		text.includes("Benchmark queries"),
+	);
+	assert.ok(planScreen.includes("OCPT Mission Control"), planScreen);
+	assert.ok(planScreen.includes("✓ 1. Benchmark queries"), planScreen);
+	assert.ok(planScreen.includes("▶ 2. Add trigram index"), planScreen);
+
+	// Switch to Specialists tab and enable ArchGuard with a click
+	const tabLine = planScreen.split("\n")[1];
+	const specCol = tabLine.indexOf("Specialists");
+	await view.mockMouse.click(specCol + 1, 1);
+	const specScreen = await view.waitForFrame((text) =>
+		text.includes("On-Demand Specialists"),
+	);
+	assert.ok(specScreen.includes("ArchGuard"), specScreen);
+	assert.ok(specScreen.includes("[Auto: ON]"), specScreen);
+
+	// Click [Enable] on ArchGuard row
+	const archRow = specScreen
+		.split("\n")
+		.findIndex((l) => l.includes("ArchGuard"));
+	const enableCol = specScreen.split("\n")[archRow].indexOf("[Enable]");
+	await view.mockMouse.click(enableCol + 1, archRow);
+	await view.waitForFrame((text) => text.includes("● ArchGuard"));
+
+	// Switch to Telemetry tab
+	const teleCol = view.captureCharFrame().split("\n")[1].indexOf("Telemetry");
+	await view.mockMouse.click(teleCol + 1, 1);
+	const teleScreen = await view.waitForFrame((text) =>
+		text.includes("Session Tool Health"),
+	);
+	assert.ok(teleScreen.includes("AgentScope"), teleScreen);
+
+	// Switch to History tab
+	const histCol = teleScreen.split("\n")[1].indexOf("History");
+	await view.mockMouse.click(histCol + 1, 1);
+	const histScreen = await view.waitForFrame((text) =>
+		text.includes("Recent Workspace Objectives"),
+	);
+	assert.ok(histScreen.includes("Optimize search indexing"), histScreen);
+
+	// Test header [Full] and [✕] buttons
+	const header = histScreen.split("\n")[0];
+	await view.mockMouse.click(header.indexOf("[Full]") + 1, 0);
+	assert.equal(fullscreen, true);
+	await view.mockMouse.click(header.indexOf("[✕]") + 1, 0);
+	assert.equal(closed, true);
+});
+
+test("prompt footer pill and composer attention banner react to task state and notices use rich dialog", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Deploy checkout v2");
+	const env = await mountAll(t, f);
+
+	// Prompt footer status pill shows live status and toggles panel on click
+	const footerView = await testRender(
+		() => env.slots.get("prompt.footer.status").render({ sessionID: "s" }),
+		{ width: 40, height: 2 },
+	);
+	t.after(() => footerView.renderer.destroy());
+	const pill = await footerView.waitForFrame((text) => text.includes("OCPT"));
+	assert.ok(pill.includes("Planning"), pill);
+	await footerView.mockMouse.click(2, 0);
+	assert.equal(env.getPanel()?.name, "ocpt");
+
+	// Composer attention banner is hidden while running smoothly, appears on pause
+	const bannerView = await testRender(
+		() => env.slots.get("session.composer.top").render({ sessionID: "s" }),
+		{ width: 64, height: 3 },
+	);
+	t.after(() => bannerView.renderer.destroy());
+	await bannerView.renderOnce();
+	assert.equal(bannerView.captureCharFrame().trim(), "");
+
+	await f.cmd("pause");
+	await env.refresh();
+	const banner = await bannerView.waitForFrame((text) =>
+		text.includes("[Resume]"),
+	);
+	assert.ok(banner.includes("OCPT Paused"), banner);
+	assert.ok(banner.includes("[Inspect]"), banner);
+
+	// Long multi-line notice opens styled rich dialog
+	env.emitNotice({
+		sessionID: "s",
+		title: "Task overview",
+		text: "In progress · Deep\n✓ Step 1\n○ Step 2",
+	});
+	const renderDialog = env.getDialog();
+	assert.equal(typeof renderDialog, "function");
+	const dlgView = await testRender(renderDialog, { width: 60, height: 14 });
+	t.after(() => dlgView.renderer.destroy());
+	await dlgView.renderOnce();
+	const dlgFrame = dlgView.captureCharFrame();
+	assert.ok(dlgFrame.includes("OCPT · Task overview"), dlgFrame);
+	assert.ok(dlgFrame.includes("[Open Mission Control]"), dlgFrame);
+});

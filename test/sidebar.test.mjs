@@ -85,3 +85,64 @@ test("human-readable errors and guide headings do not echo invalid input", async
 	assert.equal((await ask("status")).title, "Task overview");
 	assert.equal(f.sent.length, 0);
 });
+
+test("inspect RPC returns structured read-only Mission Control data without recovering saved tasks or leaking constraints", async (t) => {
+	const f = await fixture(t);
+	await f.cmd(
+		'start {"objective":"Refactor cache layer","constraints":["TopSecretConstraint"],"criteria":["Tests pass","Zero regressions"]}',
+	);
+	await f.call({
+		action: "update",
+		data: JSON.stringify({
+			plan: [
+				{ label: "Profile hot path", depends: [], risk: "low" },
+				{ label: "Patch eviction", depends: [0], risk: "high" },
+			],
+			done: 0,
+		}),
+	});
+	const revision = f.task().revision;
+	const g = await fixture(t, {}, f.store);
+	const raw = await g.rpc.inspect({ sessionID: "s" });
+	const inspected = channel.methods.inspect.output.parse(raw);
+
+	assert.equal(inspected.task?.objective, "Refactor cache layer");
+	assert.equal(inspected.task?.label, "Interrupted");
+	assert.equal(inspected.task?.plan.length, 2);
+	assert.equal(inspected.task?.plan[0].done, true);
+	assert.equal(inspected.task?.plan[1].ready, true);
+	assert.equal(inspected.task?.plan[1].risk, "high");
+	assert.equal(inspected.task?.criteriaList.length, 2);
+	assert.equal(inspected.specialists.items.length, 6);
+	assert.equal(inspected.history.length, 1);
+	assert.doesNotMatch(JSON.stringify(inspected), /TopSecretConstraint/);
+	// Strictly read-only: did not create session state or bump revision
+	assert.equal(g.r.sessions.size, 0);
+	assert.equal((await g.store.load()).tasks[0].revision, revision);
+});
+
+test("action RPC runs explicit user TUI actions through command pipeline and emits changed", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Ship new sidebar");
+	const before = f.changes.length;
+	const paused = channel.methods.action.output.parse(
+		await f.rpc.action({ sessionID: "s", command: "pause" }),
+	);
+	assert.equal(paused.ok, true);
+	assert.match(paused.text, /Paused/);
+	assert.ok(f.changes.length > before);
+
+	const enabled = channel.methods.action.output.parse(
+		await f.rpc.action({ sessionID: "s", command: "enable ArchGuard" }),
+	);
+	assert.equal(enabled.ok, true);
+	const view = await f.rpc.sidebar({ sessionID: "s" });
+	assert.deepEqual(view.active, ["ArchGuard"]);
+
+	const invalid = channel.methods.action.output.parse(
+		await f.rpc.action({ sessionID: "s", command: "enable NotARealSpec" }),
+	);
+	assert.equal(invalid.ok, false);
+	assert.equal(invalid.title, "Action needed");
+	assert.doesNotMatch(invalid.text, /NotARealSpec/);
+});

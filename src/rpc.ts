@@ -2,12 +2,33 @@ import { Rpc } from "@opencode/plugin/rpc";
 import { z } from "zod";
 
 const session = z.strictObject({ sessionID: z.string().min(1) });
+const tone = z.enum(["success", "warning", "info", "error"]);
+const planStepView = z.strictObject({
+	index: z.number(),
+	label: z.string(),
+	done: z.boolean(),
+	ready: z.boolean(),
+	risk: z.enum(["low", "medium", "high"]),
+	depends: z.array(z.number()),
+});
+const criterionView = z.strictObject({
+	index: z.number(),
+	label: z.string(),
+	verified: z.boolean(),
+	summary: z.string().optional(),
+});
+const hypothesisView = z.strictObject({
+	id: z.string(),
+	status: z.string(),
+	confidence: z.number(),
+	claim: z.string(),
+});
 const card = z.strictObject({
 	active: z.array(z.string()),
 	task: z
 		.strictObject({
 			label: z.string(),
-			tone: z.enum(["success", "warning", "info", "error"]),
+			tone,
 			objective: z.string(),
 			mode: z.string(),
 			phase: z.string(),
@@ -27,17 +48,172 @@ const card = z.strictObject({
 			budget: z.string().optional(),
 			complexity: z.string().optional(),
 			cognitivePhase: z.string().optional(),
+			thinkingMode: z.string().optional(),
 			hypotheses: z.number().optional(),
 			confirmedHypotheses: z.number().optional(),
 			memories: z.number().optional(),
 			delegations: z.number().optional(),
+			activeWorkers: z.number().optional(),
+			specChanged: z.boolean().optional(),
+			canPause: z.boolean().optional(),
+			canResume: z.boolean().optional(),
+			canVerify: z.boolean().optional(),
+			canStop: z.boolean().optional(),
+			sparkline: z.array(z.number().nullable()).optional(),
+			planPreview: z.array(planStepView).optional(),
+			criteriaPreview: z.array(criterionView).optional(),
+			activeHypotheses: z.array(hypothesisView).optional(),
 		})
 		.nullable(),
 });
+const inspection = z.strictObject({
+	task: z
+		.strictObject({
+			id: z.string(),
+			label: z.string(),
+			tone,
+			objective: z.string(),
+			description: z.string(),
+			mode: z.string(),
+			phase: z.string(),
+			done: z.number(),
+			steps: z.number(),
+			verified: z.number(),
+			criteria: z.number(),
+			cycle: z.number(),
+			limit: z.number(),
+			focus: z.string(),
+			hint: z.string(),
+			waitingReason: z.string().optional(),
+			specKind: z.string().optional(),
+			specSections: z.number(),
+			specChanged: z.boolean(),
+			strategyChanges: z.number(),
+			strategyReason: z.string().optional(),
+			strategyLast: z.string().optional(),
+			plan: z.array(planStepView),
+			criteriaList: z.array(criterionView),
+			blockers: z.array(z.string()),
+			discoveries: z.array(z.string()),
+			decisions: z.array(z.string()),
+			checkpointCount: z.number(),
+			lastCheckpoint: z.string().optional(),
+			canPause: z.boolean(),
+			canResume: z.boolean(),
+			canVerify: z.boolean(),
+			canStop: z.boolean(),
+		})
+		.nullable(),
+	cognitive: z
+		.strictObject({
+			thinkingMode: z.string(),
+			phase: z.string(),
+			complexity: z.string(),
+			reason: z.string(),
+			nextAction: z.string(),
+			hypotheses: z.array(hypothesisView),
+			openQuestions: z.array(z.string()),
+			risks: z.array(z.string()),
+		})
+		.nullable(),
+	delegations: z.array(
+		z.strictObject({
+			id: z.string(),
+			role: z.string(),
+			status: z.string(),
+			goal: z.string(),
+		}),
+	),
+	specialists: z.strictObject({
+		auto: z.boolean(),
+		items: z.array(
+			z.strictObject({
+				name: z.string(),
+				state: z.enum(["active", "ready", "disabled"]),
+				uses: z.array(z.string()),
+			}),
+		),
+		recent: z.array(
+			z.strictObject({
+				name: z.string(),
+				reason: z.string(),
+			}),
+		),
+	}),
+	brain: z.strictObject({
+		total: z.number(),
+		limit: z.number(),
+		byCategory: z.record(z.string(), z.number()),
+		byStatus: z.record(z.string(), z.number()),
+		recent: z.array(
+			z.strictObject({
+				id: z.string(),
+				category: z.string(),
+				status: z.string(),
+				title: z.string(),
+				confidence: z.number(),
+			}),
+		),
+	}),
+	telemetry: z.strictObject({
+		steps: z.number(),
+		input: z.number(),
+		output: z.number(),
+		read: z.number(),
+		write: z.number(),
+		cost: z.number().optional(),
+		priced: z.number(),
+		rolling: z.number().optional(),
+		cacheLow: z.boolean(),
+		sparkline: z.array(z.number().nullable()),
+		budget: z.string().optional(),
+		sessionCalls: z.number(),
+		failures: z.number(),
+		loops: z.number(),
+		repeatedReads: z.number(),
+		repeatedSearches: z.number(),
+		topTools: z.array(
+			z.strictObject({
+				name: z.string(),
+				ms: z.number(),
+			}),
+		),
+	}),
+	history: z.array(
+		z.strictObject({
+			id: z.string(),
+			label: z.string(),
+			tone,
+			objective: z.string(),
+			mode: z.string(),
+			done: z.number(),
+			steps: z.number(),
+			verified: z.number(),
+			criteria: z.number(),
+			currentSession: z.boolean(),
+			resumable: z.boolean(),
+		}),
+	),
+});
+const actionInput = z.strictObject({
+	sessionID: z.string().min(1),
+	command: z.string().min(1).max(4000),
+});
+const actionOutput = z.strictObject({
+	ok: z.boolean(),
+	title: z.string(),
+	text: z.string(),
+});
 export type Card = z.infer<typeof card>;
+export type Inspection = z.infer<typeof inspection>;
+export type ActionResult = z.infer<typeof actionOutput>;
 export const channel = Rpc.define({
 	id: "ocpt",
-	methods: { sidebar: { input: session, output: card } },
+	methods: {
+		sidebar: { input: session, output: card },
+		inspect: { input: session, output: inspection },
+		action: { input: actionInput, output: actionOutput },
+	},
 	events: {
 		changed: { schema: session },
 		notice: {
