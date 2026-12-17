@@ -7,6 +7,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 ---
 
+## [0.7.1] - 2026-12-18
+
+### Highlights
+
+OCPT can now keep an active objective running when the plugin reloads during read-only research or between completed actions.
+
+### Fixed
+
+- Reattach to a busy session without queuing a duplicate turn, resetting progress or discarding verification receipts.
+- Preserve existing pauses and permission denials. Wait for explicit resume when the host is idle, permissions are pending or session state cannot be confirmed.
+- Keep interrupted writes and checks behind the existing inspection and reconciliation safeguards. Linked Markdown objectives still require a source check on resume.
+
+### Upgrade & Install
+
+Update the plugin to 0.7.1 and run `/reload` in OpenCode. For a local checkout, run `npm ci --ignore-scripts` and `npm run build` first. Use `/ocpt resume` for objectives already waiting before the upgrade.
+
+---
+
 ## [0.7.0] - 2026-12-16
 
 ### Highlights

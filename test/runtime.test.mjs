@@ -126,6 +126,63 @@ test("host validation and permissions apply before state changes", async (t) => 
 	assert.equal(f.task().status, "WAITING");
 	assert.match(f.task().waiting.reason, /Permission/);
 });
+test("clean reload during a read preserves progress and admits only one continuation", async (t) => {
+	const f = await fixture(t);
+	await f.cmd("start Check tax");
+	await update(f, { plan: [step], done: 0 });
+	await run(f);
+	await f.hooks["execute.before"]({ ...check, tool: "read", id: "read1" });
+	const saved = f.task();
+	f.close();
+	const g = await fixture(t, {}, f.store);
+	g.host.session.get = async () => ({ time: { busy: 20, idle: 10 } });
+	await g.cmd("status");
+	assert.deepEqual(g.task(), saved);
+	assert.equal(g.r.session("s").suspended, false);
+	await g.idle();
+	assert.equal(g.sent.length, 0);
+	const e = await g.context();
+	assert.doesNotMatch(JSON.stringify(e.messages), /Persistent work suspended/);
+	await Promise.all([g.idle(), g.idle()]);
+	assert.equal(g.sent.length, 1);
+});
+test("reload preserves pauses and permission denials during a busy turn", async (t) => {
+	for (const reason of ["Paused by user", "Permission denied"]) {
+		const f = await fixture(t);
+		await f.cmd("start Check tax");
+		if (reason === "Paused by user") await f.cmd("pause");
+		else await f.r.interrupt("s", reason);
+		const saved = f.task();
+		f.close();
+		const g = await fixture(t, {}, f.store);
+		g.host.session.get = async () => ({ time: { busy: 20 } });
+		await g.context();
+		assert.deepEqual(g.task(), saved);
+		assert.equal(g.r.session("s").suspended, true);
+		await g.idle();
+		assert.equal(g.sent.length, 0);
+	}
+});
+test("reload waits on pending permissions, unavailable host state or idle sessions", async (t) => {
+	for (const mode of ["pending", "unavailable", "idle"]) {
+		const f = await fixture(t);
+		await f.cmd("start Check tax");
+		f.close();
+		const g = await fixture(t, {}, f.store);
+		g.host.session.get = async () => ({
+			time: { busy: 10, idle: mode === "idle" ? 20 : 5 },
+		});
+		if (mode === "pending") g.host.permission.list = async () => [{}];
+		if (mode === "unavailable")
+			g.host.permission.list = async () => {
+				throw Error("offline");
+			};
+		await g.context();
+		assert.match(g.task().waiting.reason, new RegExp(mode));
+		await g.idle();
+		assert.equal(g.sent.length, 0);
+	}
+});
 test("runtime recovers interrupted write and requires reconciliation before another action", async (t) => {
 	const f = await fixture(t);
 	await f.cmd("start Fix tax");
@@ -138,6 +195,7 @@ test("runtime recovers interrupted write and requires reconciliation before anot
 	const id = f.task().id;
 	f.close();
 	const g = await fixture(t, {}, f.store);
+	g.host.session.get = async () => ({ time: { busy: 20 } });
 	assert.match(await g.cmd("status"), /Waiting.*\n[\s\S]*Runtime reloaded/);
 	await g.cmd(`resume ${id}`, "new");
 	assert.equal(g.r.session("new").task.recovery.uncertain, true);

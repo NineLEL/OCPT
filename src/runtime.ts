@@ -198,22 +198,50 @@ export class Runtime {
 		if (s.known) return s;
 		const t = current((await this.store.load()).tasks, id);
 		if (s.known) return s;
-		// After a reload the host may have stopped between admission and observation.
-		if (t && running(t))
-			s.set(
-				await this.store.change(
+		// A clean reload can reattach to the current turn without admitting another.
+		// Leave interrupted actions to explicit resume and reconciliation.
+		let restored = t;
+		if (t && running(t)) {
+			const reason = await this.reloadStop(id, t, s.suspended);
+			if (s.known) return s;
+			if (reason)
+				restored = await this.store.change(
 					id,
-					(x) =>
-						rest(x, "Runtime reloaded; inspect work and resume explicitly"),
+					(x) => {
+						if (running(x)) rest(x, reason);
+					},
 					t.id,
-				),
-			);
-		else s.set(t);
-		if (t) {
-			s.router.history.push(...t.activations);
-			s.suspended = true;
+				);
+		}
+		if (s.known) return s;
+		s.set(restored);
+		if (restored) {
+			s.router.history.push(...restored.activations);
+			s.suspended = !running(restored);
 		}
 		return s;
+	}
+	private async reloadStop(id: string, t: Task, unavailable: boolean) {
+		if (
+			unavailable ||
+			t.recovery.pending.length ||
+			t.recovery.uncertain ||
+			t.delegations.some((d) => d.status === "running")
+		)
+			return "Runtime reloaded; inspect work and resume explicitly";
+		const budget = budgetStop(t.usage, this.settings);
+		if (budget) return budget;
+		if (t.spec?.changed || t.spec?.kind === "file")
+			return "Runtime reloaded; resume to recheck the linked specification";
+		try {
+			if ((await this.host.permission.list({ sessionID: id })).length)
+				return "Permission pending; resolve before resuming";
+			const { time } = await this.host.session.get({ sessionID: id });
+			if (!time.busy || (time.idle && time.idle >= time.busy))
+				return "Runtime reloaded while idle; resume explicitly";
+		} catch {
+			return "Runtime reloaded; host state unavailable, resume explicitly";
+		}
 	}
 	async change(id: string, fn: (t: Task) => void) {
 		const s = this.session(id);
